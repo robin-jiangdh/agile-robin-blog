@@ -25,7 +25,9 @@ const BLOG_DIR = 'data/blog'
 const IMG_ROOT = 'public/static/images/notion'
 
 if (!TOKEN) {
-  console.log('NOTION_TOKEN not set — skipping sync (add it under repo Settings > Secrets > Actions).')
+  console.log(
+    'NOTION_TOKEN not set — skipping sync (add it under repo Settings > Secrets > Actions).'
+  )
   process.exit(0)
 }
 
@@ -39,7 +41,8 @@ async function api(pathname, method = 'GET', body) {
     },
     body: body ? JSON.stringify(body) : undefined,
   })
-  if (!res.ok) throw new Error(`Notion API ${method} ${pathname} -> ${res.status}: ${await res.text()}`)
+  if (!res.ok)
+    throw new Error(`Notion API ${method} ${pathname} -> ${res.status}: ${await res.text()}`)
   return res.json()
 }
 
@@ -111,16 +114,30 @@ async function blocksToMd(blocks, slug, imgState, indent = 0) {
         if (t) lines.push(pad + t)
         break
       }
-      case 'heading_1': lines.push(`# ${richText(b.heading_1.rich_text)}`); break
-      case 'heading_2': lines.push(`## ${richText(b.heading_2.rich_text)}`); break
-      case 'heading_3': lines.push(`### ${richText(b.heading_3.rich_text)}`); break
-      case 'bulleted_list_item': lines.push(`${pad}- ${richText(b.bulleted_list_item.rich_text)}`); break
-      case 'numbered_list_item': lines.push(`${pad}${++numbered}. ${richText(b.numbered_list_item.rich_text)}`); break
+      case 'heading_1':
+        lines.push(`# ${richText(b.heading_1.rich_text)}`)
+        break
+      case 'heading_2':
+        lines.push(`## ${richText(b.heading_2.rich_text)}`)
+        break
+      case 'heading_3':
+        lines.push(`### ${richText(b.heading_3.rich_text)}`)
+        break
+      case 'bulleted_list_item':
+        lines.push(`${pad}- ${richText(b.bulleted_list_item.rich_text)}`)
+        break
+      case 'numbered_list_item':
+        lines.push(`${pad}${++numbered}. ${richText(b.numbered_list_item.rich_text)}`)
+        break
       case 'to_do':
         lines.push(`${pad}- [${b.to_do.checked ? 'x' : ' '}] ${richText(b.to_do.rich_text)}`)
         break
-      case 'toggle': lines.push(`${pad}- ${richText(b.toggle.rich_text)}`); break
-      case 'quote': lines.push(`> ${richText(b.quote.rich_text)}`); break
+      case 'toggle':
+        lines.push(`${pad}- ${richText(b.toggle.rich_text)}`)
+        break
+      case 'quote':
+        lines.push(`> ${richText(b.quote.rich_text)}`)
+        break
       case 'callout': {
         const icon = b.callout.icon?.emoji ? `${b.callout.icon.emoji} ` : ''
         lines.push(`> ${icon}${richText(b.callout.rich_text)}`)
@@ -131,9 +148,15 @@ async function blocksToMd(blocks, slug, imgState, indent = 0) {
         lines.push('```' + lang, plain(b.code.rich_text), '```')
         break
       }
-      case 'divider': lines.push('---'); break
-      case 'equation': lines.push('$$', b.equation.expression, '$$'); break
-      case 'bookmark': lines.push(`[${b.bookmark.caption?.[0]?.plain_text || b.bookmark.url}](${b.bookmark.url})`); break
+      case 'divider':
+        lines.push('---')
+        break
+      case 'equation':
+        lines.push('$$', b.equation.expression, '$$')
+        break
+      case 'bookmark':
+        lines.push(`[${b.bookmark.caption?.[0]?.plain_text || b.bookmark.url}](${b.bookmark.url})`)
+        break
       case 'image': {
         const src = b.image.type === 'file' ? b.image.file.url : b.image.external.url
         const local = await saveImage(src, slug, ++imgState.n)
@@ -159,7 +182,12 @@ async function blocksToMd(blocks, slug, imgState, indent = 0) {
     }
     if (b.has_children && b.type !== 'table') {
       const kids = await allChildren(b.id)
-      const nested = await blocksToMd(kids, slug, imgState, indent + (b.type.includes('list_item') || b.type === 'toggle' ? 1 : 0))
+      const nested = await blocksToMd(
+        kids,
+        slug,
+        imgState,
+        indent + (b.type.includes('list_item') || b.type === 'toggle' ? 1 : 0)
+      )
       lines.push(...nested)
     }
     if (!b.type.includes('list_item')) lines.push('')
@@ -193,7 +221,10 @@ async function main() {
 
     const imgState = { n: 0 }
     const blocks = await allChildren(page.id)
-    const body = (await blocksToMd(blocks, slug, imgState)).join('\n').replace(/\n{3,}/g, '\n\n').trim()
+    const body = (await blocksToMd(blocks, slug, imgState))
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
 
     const fm = [
       '---',
