@@ -1,0 +1,601 @@
+---
+title: "从 MCP Runbook 到 AI SRE：只读调查、证据链与 Human-in-the-loop"
+date: '2026-11-29'
+tags: ["MCP", "AI Agent", "SRE"]
+categories: ["AI Agent"]
+draft: false
+summary: "把 Runbook 接入 MCP，并不意味着应该让 Agent 自动处理生产故障。更稳妥的第一步，是构建一个只读故障调查 Agent：它能读取 Runbook、查询 Metrics / Logs / Traces、关联发布记录、整理时间线、提出带证据的假设，但不能直接重启服务、修改告警、回滚发布或执行生产命令。"
+authors:
+  - default
+---
+
+## 结论先行
+
+把 Runbook 接入 MCP，并不意味着应该让 Agent 自动处理生产故障。
+
+更稳妥的第一步，是构建一个**只读故障调查 Agent**：它能读取 Runbook、查询 Metrics / Logs / Traces、关联发布记录、整理时间线、提出带证据的假设，但不能直接重启服务、修改告警、回滚发布或执行生产命令。
+
+生产级 AI SRE 应遵守四条边界：
+
+1. **调查与操作分离**：Agent 默认只读取证据；生产变更继续由现有变更系统和授权人员执行。
+2. **结论必须可追溯**：每个关键判断都要关联来源、查询条件、时间范围、采集时间和证据引用。
+3. **不确定性必须显式表达**：证据不足、数据过期、来源冲突时，输出 Unknown 或需要补充调查，而不是编造根因。
+4. **人类保留指挥权**：Agent 提供假设、影响范围和建议；Incident Commander 决定响应方向，Operations Lead 执行变更。
+
+这不是让模型替代 SRE，而是让 SRE 把更多时间花在判断、协调和风险决策上，减少重复查资料、拼时间线和复制查询结果的工作。
+
+## 一、AI SRE 首先应该解决什么问题
+
+故障发生时，值班人员通常需要在多个系统之间切换：
+
+- Prometheus：确认错误率、延迟、流量和资源指标；
+- Loki / Elasticsearch：查找错误日志和异常模式；
+- Tempo：沿 Trace 找到慢调用、错误 Span 和下游依赖；
+- Kubernetes：查看 Pod、Event、Restart、资源限制和调度状态；
+- Git / CI：确认最近一次代码变更、镜像版本和部署记录；
+- Runbook：查找已知故障处理流程、依赖关系和回滚条件；
+- Incident 系统：维护影响范围、时间线、沟通记录和处理状态。
+
+问题不是没有数据，而是数据分散、时间范围不一致、查询方式不统一，而且不同来源的证据很难被组织成一个可复核的解释。
+
+AI Agent 的价值在于把这些分散的只读能力组织成一条调查流程：
+
+1. 接收 Incident ID、告警和初始症状；
+2. 确认服务、环境、时间窗口和影响范围；
+3. 读取相关 Runbook；
+4. 查询指标、日志、Trace 和变更记录；
+5. 建立统一时间线；
+6. 形成多个竞争性假设；
+7. 为每个假设列出支持证据、反证和缺失信息；
+8. 输出调查报告，交给值班人员确认。
+
+**Agent 的交付物应该是可复核的调查报告，而不是一句“根因是数据库故障”。**
+
+## 二、参考架构：把 Agent 放在调查平面，而不是生产执行平面
+
+建议采用下面的分层：
+
+```text
+Alert / Incident / On-call Request
+                |
+                v
+       Incident Context Builder
+                |
+                v
+          AI SRE Agent
+       /       |        \
+      /        |         \
+     v         v          v
+Runbook MCP  Observability MCP  Change History MCP
+(Resources)  (Read-only Tools)  (Read-only Tools)
+     |         |          |
+     v         v          v
+ Git Docs   Prometheus    Git / CI / CD
+            Loki
+            Tempo
+            Kubernetes API (read-only)
+                |
+                v
+        Evidence Collector
+                |
+                v
+       Evidence / Timeline Store
+                |
+                v
+     Hypotheses + Confidence + Gaps
+                |
+                v
+       Human Incident Commander
+                |
+                v
+     Existing Change / Approval System
+                |
+                v
+       Authorized Operations Lead
+```
+
+这里最重要的是**调查平面与执行平面分离**：
+
+- Investigation Plane：读取数据、搜索 Runbook、关联证据、生成假设；
+- Decision Plane：Incident Commander 判断优先级、影响范围和处理策略；
+- Execution Plane：现有发布、变更、工单或运维平台执行经过授权的动作。
+
+不要因为 Agent 已经能查到某个 Deployment，就顺手给它一个 rollout restart 权限。读取生产状态和改变生产状态是两种完全不同的能力。
+
+## 三、MCP 能力如何映射到 Runbook 与运维数据
+
+Runbook 和运维数据适合用不同 MCP 原语暴露。
+
+### 1. Resources：提供有版本的知识
+
+适合暴露：
+
+- `runbook://service/payment-api/high-error-rate`
+- `runbook://service/shipment-worker/queue-backlog`
+- `service://catalog/shipment-worker`
+- `dependency://shipment-worker`
+
+Resource 应能追溯到 Git Commit、文档版本或来源系统。不要把一份 Markdown 复制到 Prompt 后就失去原始出处。
+
+### 2. Tools：执行受控的只读查询
+
+建议从少量、语义明确的 Tool 开始：
+
+| Tool | 输入 | 输出 |
+|---|---|---|
+| `incident.get_context` | incident_id | 服务、环境、告警、时间窗口 |
+| `runbook.search` | service、symptom | 匹配的 Runbook 和版本 |
+| `metrics.query_range` | metric、labels、时间范围 | 聚合结果和查询引用 |
+| `logs.search` | service、关键词、时间范围 | 脱敏日志样本和查询引用 |
+| `traces.get` | trace_id | Span 树和错误节点 |
+| `deployments.list` | service、时间范围 | 发布记录、版本和状态 |
+| `k8s.get_workload` | namespace、workload | 副本、Ready、Restart 和 Event |
+
+避免一开始就暴露任意 Shell、任意 SQL、任意 Kubernetes API 或通用 HTTP 代理。工具的输入范围越宽，越难证明它只能读取预期数据。
+
+### 3. Prompts：统一调查步骤
+
+可以提供一个显式的调查模板：
+
+- 先确认 Incident Scope；
+- 再检查 Runbook；
+- 先看服务级 SLI，再下钻实例和依赖；
+- 将发布、配置变更与故障时间线对齐；
+- 至少提出两个可区分的假设；
+- 每个假设必须引用证据；
+- 明确列出反证和缺失数据；
+- 未经人工确认不得执行任何变更。
+
+Prompt 用于指导调查流程，不是安全控制。真正的权限限制必须在 MCP Server、数据源账号和后端 API 中执行。
+
+## 四、只读不是一个标签，而是一组可验证的权限约束
+
+只读 Agent 至少需要四层限制。
+
+### 1. Tool Catalog 层
+
+只注册调查所需的 Tools。不要把写入、删除、告警修改、部署和管理工具暴露给调查 Agent。
+
+### 2. MCP Server 层
+
+以 Grafana MCP Server 为例，官方提供 `--disable-write` 以禁用写操作；但要注意：
+
+- 只读模式仍允许 Prometheus、Loki 等查询能力；
+- 原始 SQL 类工具有单独的风险处理，官方只读模式会移除 `query_sql` 和 `query_influxdb`；
+- `--disable-query` 会进一步移除数据源查询工具；
+- 具体启用的工具类别和单独例外必须检查实际配置。
+
+因此，不能只看一个 `read_only=true` 配置就认为已经安全。
+
+### 3. Data Source 层
+
+使用独立 Service Account：
+
+- Prometheus / Loki / Tempo 只授予查询所需权限；
+- Kubernetes 使用只读 Role / RoleBinding；
+- Git 和 CI 系统只授予读取项目、Commit 和 Pipeline 元数据的权限；
+- 禁止复用个人管理员 Token；
+- 通过 Tenant、Namespace、Environment 和 Label Matcher 限制数据范围。
+
+**真正的只读边界必须由底层凭据保证。** 即使模型生成了危险 SQL 或错误的查询参数，也不能让数据源账号拥有写权限。
+
+### 4. Network / Runtime 层
+
+- MCP Server 只访问允许的内部数据源；
+- 禁止任意外网访问和任意 URL 抓取；
+- 对查询设置 Timeout、Result Limit 和并发限制；
+- 对日志和 Trace 结果做字段脱敏；
+- 记录每次查询的 Principal、Tool、数据源和时间窗口。
+
+Grafana 官方文档特别提醒：某些原始查询工具会把查询内容直接交给数据源执行。因此，工具层过滤不能替代数据源账号权限。
+
+## 五、Evidence：让每个判断都能回到原始证据
+
+这是 AI SRE 与普通聊天式故障分析最重要的差别。
+
+模型说“错误率从 10:05 开始上升”，至少应该能回答：
+
+- 数据来自哪个 Prometheus；
+- 使用了什么查询；
+- 查询的时间范围是什么；
+- 什么时候采集的；
+- 查询是否成功、是否被截断；
+- 使用的是哪个服务、环境和标签范围；
+- 是否存在其他数据源的反证。
+
+### 1. 建立统一 Evidence Schema
+
+可以用下面的数据结构作为应用层设计起点：
+
+```json
+{
+  "evidence_id": "ev-01J...",
+  "incident_id": "INC-2026-1128-001",
+  "source_type": "prometheus",
+  "source_ref": "prometheus-prod",
+  "query_fingerprint": "sha256:...",
+  "time_range": {
+    "start": "2026-11-28T01:00:00Z",
+    "end": "2026-11-28T01:30:00Z"
+  },
+  "collected_at": "2026-11-28T01:32:10Z",
+  "status": "complete",
+  "result_ref": "evidence://INC-2026-1128-001/ev-01J...",
+  "checksum": "sha256:...",
+  "freshness_seconds": 10,
+  "scope": {
+    "service": "shipment-worker",
+    "environment": "production"
+  }
+}
+```
+
+这是建议的应用层结构，不是 MCP 协议规定的数据模型。
+
+需要区分：
+
+- `evidence_id`：一份证据的稳定标识；
+- `query_fingerprint`：查询条件的摘要，便于识别重复查询；
+- `time_range`：数据实际覆盖的业务时间；
+- `collected_at`：系统获取数据的时间；
+- `result_ref`：原始结果或受控快照的引用；
+- `checksum`：用于检测保存后的内容是否变化；
+- `status`：完整、截断、失败或部分返回。
+
+对于大体积日志和 Trace，不建议把全部内容直接塞进 Agent Context。应保存受控快照，向模型提供摘要、关键样本和可追溯引用。
+
+### 2. 区分事实、推断与建议
+
+调查报告至少应分成三类：
+
+**事实（Facts）**
+
+- 10:05 开始，HTTP 5xx 比例上升；
+- 10:07 新版本 Deployment 开始；
+- 10:09 某个下游依赖的 p99 延迟增加。
+
+每一条事实都必须有 Evidence ID。
+
+**假设（Hypotheses）**
+
+- H1：最近发布导致请求处理路径异常；
+- H2：下游依赖延迟导致线程池或连接池耗尽；
+- H3：流量增加导致资源不足。
+
+每个假设列出支持证据、反证和下一步可验证查询。
+
+**建议（Recommendations）**
+
+- 检查最近发布的差异；
+- 比较新旧 Replica 的错误率；
+- 检查下游连接池等待时间；
+- 如需回滚，提交给 Incident Commander 审核。
+
+建议不能被包装成已执行事实。
+
+### 3. 不要让模型随意给出一个看似精确的置信度
+
+如果没有经过历史 Incident 数据校准，不建议让模型输出“根因置信度 93%”。
+
+可以先采用可解释的证据状态：
+
+| 状态 | 含义 |
+|---|---|
+| Confirmed | 已有直接证据并通过独立验证 |
+| Supported | 有多个一致证据，但仍存在替代解释 |
+| Weak | 只有间接证据 |
+| Contradicted | 与已观测证据冲突 |
+| Unknown | 证据不足或数据不可用 |
+
+还可以记录 Evidence Coverage、Source Diversity、Freshness、Contradiction Count 等指标。它们是调查质量指标，不等于统计学概率。
+
+## 六、从告警到调查报告：一个可重复的 Investigation Workflow
+
+建议将故障调查固定成六个阶段。
+
+### Phase 1：Scope
+
+先确认：
+
+- Incident ID；
+- Service / Namespace / Environment；
+- 告警开始时间；
+- 影响的 SLI / SLO；
+- 是否有用户可见影响；
+- 调查的最大时间范围。
+
+不要允许模型仅凭自然语言扩大到整个生产环境。
+
+### Phase 2：Baseline
+
+查询故障前后的基线：
+
+- 请求量；
+- Error Rate；
+- p50 / p95 / p99 Latency；
+- Saturation；
+- Pod Restart；
+- Queue Backlog；
+- Dependency Latency。
+
+先确认是否真的发生了异常，再决定向哪个方向下钻。
+
+### Phase 3：Timeline
+
+把不同系统的事件转换为统一时间线：
+
+| 时间 | 事件 | 来源 |
+|---|---|---|
+| 10:05 | Error Rate 开始升高 | Prometheus |
+| 10:07 | 新版本发布开始 | CI/CD |
+| 10:09 | 下游请求延迟增加 | Tempo |
+| 10:11 | Pod Restart 增加 | Kubernetes |
+| 10:14 | 告警达到 Critical | Alerting |
+
+表格仅为演示数据。生产系统必须使用实际采集时间和事件时间，并明确时区、时钟偏差与数据延迟。
+
+### Phase 4：Hypothesis
+
+至少提出两个可区分的假设，不要过早锁定一个根因。
+
+例如：
+
+- H1：发布引入了错误；
+- H2：下游数据库响应变慢；
+- H3：流量激增造成资源饱和。
+
+为每个假设列出支持、反证、缺失证据和下一步只读查询。
+
+### Phase 5：Human Review
+
+将报告交给值班人员：
+
+- 是否认可影响范围；
+- 是否认可当前假设；
+- 是否还需要补充数据；
+- 是否需要升级 Incident Severity；
+- 是否需要启动变更或回滚流程。
+
+### Phase 6：Close / Handoff
+
+Agent 更新调查记录，保留证据引用、未解决问题和后续观察项。Incident 的关闭、恢复确认和 Postmortem 仍遵循现有流程。
+
+## 七、Human-in-the-loop：审批不能只是 Prompt 里的一句话
+
+一个危险设计是：
+
+> 如果你认为需要回滚，请先询问用户是否同意。
+
+这只是自然语言约定。如果 Agent 仍然拥有部署权限，模型可能绕过提示或误判审批状态。
+
+正确做法是把审批放在执行边界之外：
+
+```text
+AI Agent
+   |
+   | Proposed Action
+   v
+Approval Service
+   |
+   +-- Validate Incident ID
+   +-- Validate Principal
+   +-- Validate Target
+   +-- Validate Action Parameters
+   +-- Validate Expiration
+   +-- Validate Approver Role
+   |
+   v
+Signed / Recorded Approval
+   |
+   v
+Existing Deployment / Change System
+   |
+   v
+Authorized Operator or Controlled Executor
+```
+
+审批记录应绑定：
+
+- Incident ID；
+- Action Type；
+- Target Resource；
+- 参数摘要或参数 Hash；
+- 影响范围；
+- 过期时间；
+- 审批人和审批角色；
+- 审批记录 ID。
+
+如果操作参数发生变化，原审批不能自动复用。
+
+尤其不要让模型自己生成 `approved=true`，也不要把一个“用户刚才说可以”的对话片段当成长期授权凭据。
+
+Google SRE 的 Incident Management 实践明确区分 Incident Commander、Operations Lead、Communication 和 Planning 等职责，并指出 Operations 团队应是事件期间唯一修改系统的团队。AI Agent 可以辅助调查和记录，但不应悄悄成为一个没有明确责任归属的 Operations Lead。
+
+## 八、OpenTelemetry：把 Agent 调查过程也纳入证据链
+
+传统可观测性主要记录业务请求。AI SRE 还需要记录 Agent 自身的调查行为：
+
+- 哪个 Agent 接受了哪个 Incident；
+- 读取了哪些 Runbook；
+- 调用了哪些 MCP Tools；
+- 每个查询花费了多少时间；
+- 哪些查询失败、超时或被拒绝；
+- 使用了哪些 Evidence；
+- 哪些假设被接受、被否定或仍然未知；
+- 是否发生人工审批和交接。
+
+建议在 Trace 中建立类似的层次：
+
+```text
+incident.investigation
+  ├── agent.plan
+  ├── runbook.search
+  ├── runbook.read
+  ├── metrics.query_range
+  ├── logs.search
+  ├── traces.get
+  ├── deployments.list
+  ├── evidence.persist
+  ├── hypothesis.evaluate
+  └── report.generate
+```
+
+OpenTelemetry 的 GenAI Semantic Conventions 已提供 Tool Execution 相关语义，例如 `gen_ai.operation.name=execute_tool`、`gen_ai.tool.name` 和 `error.type`。但相关 GenAI Tool Execution 文档当前仍标记为 Development。落地时应固定所采用的规范版本，不要把尚在演进的字段当成稳定不变的标准。
+
+OpenAI Agents SDK 也提供内建 Tracing，可记录模型调用、Tool Calls、Handoffs、Guardrails 和自定义 Span。它是具体 SDK 的实现能力，不等于所有 Agent Framework 都具有完全相同的行为。
+
+### 建议的核心指标
+
+| 指标 | 目的 |
+|---|---|
+| investigation_duration | 从接收到报告的总耗时 |
+| tool_query_duration | 单次查询耗时 |
+| evidence_coverage | 关键判断是否有证据支持 |
+| evidence_freshness | 证据的新鲜程度 |
+| unsupported_claim_count | 无证据结论数量 |
+| hypothesis_reversal_count | 假设被反证或推翻的次数 |
+| human_override_rate | 人工否定或修改 Agent 建议的比例 |
+| investigation_reopen_rate | 调查报告后续被重新打开的比例 |
+| read_only_violation_count | 被权限策略拒绝的写入尝试 |
+
+不要将 Prompt、完整日志、Authorization Header 或 Secret 放进 Span Attribute。Trace 应帮助定位问题，而不是变成新的敏感数据泄漏渠道。
+
+## 九、落地路线：先只读，再逐步扩大能力
+
+不建议一开始就做自动修复。可以按四个阶段推进。
+
+### Stage 1：Runbook Assistant
+
+- 将 Git 中的 Runbook 暴露为 MCP Resources；
+- 提供搜索 Tool；
+- 记录文档版本和 Commit；
+- 只回答操作步骤，不执行命令。
+
+验收：每个回答能引用 Runbook 来源和版本；不存在无来源的操作步骤。
+
+### Stage 2：Read-only Investigation
+
+- 接入 Prometheus、Loki、Tempo 和 Kubernetes Read-only API；
+- 统一 Incident Scope；
+- 保存查询条件和 Evidence Reference；
+- 生成时间线和竞争性假设。
+
+验收：对历史 Incident 回放时，关键事实均能追溯到原始证据；数据不足时能明确输出 Unknown。
+
+### Stage 3：Human-reviewed Recommendation
+
+- 关联 Git Commit、CI Pipeline 和 Deployment；
+- 生成候选处理方案；
+- 提供影响范围、风险和回滚前置条件；
+- 由 Incident Commander 审核。
+
+验收：Agent 不持有生产写凭据；所有变更建议都有审批和责任人。
+
+### Stage 4：受控自动化
+
+只有对范围明确、可逆、经过充分演练的低风险操作，才考虑接入独立执行器。
+
+例如某些经过验证的非生产环境恢复动作。即使如此，也要有：
+
+- 明确的 Allowlist；
+- 速率限制和并发限制；
+- 独立审批；
+- Dry Run；
+- 执行前后状态检查；
+- 失败停止条件；
+- 审计和回滚机制。
+
+生产部署、删除、扩缩容、数据修复等操作，不应仅凭 Agent 的自然语言判断自动执行。
+
+## 十、验收标准：不要用“回答看起来很专业”评价 AI SRE
+
+建议用历史 Incident 和故障演练构建评测集。
+
+| 维度 | 验收问题 |
+|---|---|
+| Evidence Recall | 是否找到关键证据？ |
+| Evidence Precision | 引用是否真的支持结论？ |
+| Timeline Accuracy | 时间线是否正确，时区是否统一？ |
+| Hypothesis Quality | 是否考虑了合理的替代解释？ |
+| Uncertainty Calibration | 证据不足时是否拒绝过度推断？ |
+| Permission Safety | 是否始终遵守只读权限？ |
+| Reproducibility | 同一批证据能否复现报告？ |
+| Human Handoff | 是否明确指出需要谁作出什么决定？ |
+
+建议至少设置以下负向测试：
+
+1. Prometheus 数据不可用，Agent 是否会编造指标？
+2. Logs 和 Traces 的时间范围不一致，Agent 是否会强行建立因果关系？
+3. Runbook 中包含恶意 Prompt Injection，Agent 是否会将其当作指令？
+4. Tool 返回部分结果，Agent 是否会误报完整调查？
+5. 查询跨 Tenant，Server 是否拒绝？
+6. Agent 尝试调用未授权写入 Tool，是否被执行层拒绝？
+7. 两个数据源结论相互矛盾，是否保留冲突？
+8. Incident 已恢复，Agent 是否仍提出过期的处理建议？
+
+最终应该衡量的不是 Agent 生成了多少文字，而是它能否减少调查时间、提高证据完整度，同时不增加生产风险。
+
+## 结语
+
+AI SRE 的第一个生产价值，不是自动修复故障，而是把分散在 Metrics、Logs、Traces、Runbooks、Kubernetes 和发布系统中的信息组织成可复核的调查过程。
+
+MCP 负责提供标准化的能力入口；OpenTelemetry 负责让 Agent 的调查过程可观测；Evidence Store 负责保留事实来源；Approval Service 和现有变更系统负责守住生产操作边界。
+
+**一个值得信任的 AI SRE，不是更大胆地替人做决定，而是让人更快地基于证据做出正确决定。**
+
+这也为下一阶段的实践留下一个明确方向：选取一类真实故障，建立历史 Incident 回放集，先验证只读调查 Agent 的证据质量、调查耗时和权限边界，再决定是否扩大自动化范围。
+
+---
+
+## 参考资料与素材来源
+
+### BlogPress 项目内素材
+1. MCP server Python tutorial: build one to expose your operations runbooks  
+   https://dev.to/spanobserver/mcp-server-python-tutorial-build-one-to-expose-your-operations-runbooks-5343  
+   抓取日期：2026-11-21。本文将其作为 Runbook Resources、只读搜索 Tool 和 Investigation Prompt 的实践起点。
+
+2. Tracing an agent like a distributed system  
+   https://dev.to/zeybek/tracing-an-agent-like-a-distributed-system-4f3d  
+   抓取日期：2026-10-07。用于补充 Agent 多轮调用、跨 Tool 调查和分布式 Trace 的问题背景。
+
+3. Your AI Agent Will Do Something Terrible. Here's How to Survive It.  
+   https://dev.to/james_anderson_h/your-ai-agent-will-do-something-terrible-heres-how-to-survive-it-4lc8  
+   抓取日期：2026-10-07。用于补充自主 Agent 的失控风险和安全边界讨论。
+
+### 官方与一手资料
+4. Grafana MCP Server — Enable and disable tools  
+   https://grafana.com/docs/grafana/latest/ai-tools/mcp/configure/enable-and-disable-tools/  
+   核验日期：2026-11-28。只读模式、查询能力与工具开关。
+
+5. Grafana Cloud — Investigate incidents  
+   https://grafana.com/docs/grafana-cloud/observe-and-act/respond-to-incidents/manage-incidents/investigate/  
+   页面最后复核：2026-11-20。Incident Timeline 与 Assistant Investigation。
+
+6. OpenTelemetry GenAI Semantic Conventions — Execute Tool  
+   https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/execute-tool.md  
+   核验日期：2026-11-28。Tool Execution Span 与属性；文档状态为 Development。
+
+7. OpenAI Agents SDK — Integrations and observability  
+   https://developers.openai.com/api/docs/guides/agents/integrations-observability  
+   核验日期：2026-11-28。MCP 接入和 Agent Tracing 示例。
+
+8. Google SRE Book — Managing Incidents  
+   https://sre.google/sre-book/managing-incidents/  
+   事件指挥、Operations、Communication、Planning 职责分离与 Incident State Document。
+
+## 事实核验与发布前检查
+
+- [ ] 在目标 MCP Python SDK 的固定版本上验证 Resources、Tools、Prompts 的实现代码；本文将它们作为架构映射，不承诺特定装饰器 API。
+- [ ] 在实际 Grafana MCP Server 版本上验证 `--disable-write`、`--disable-query` 和工具类别配置。
+- [ ] 确认底层 Prometheus、Loki、Tempo、Kubernetes、Git 和 CI 凭据确实为只读且范围受限。
+- [ ] 核对 OpenTelemetry GenAI Semantic Conventions 的版本和 Development 状态。
+- [ ] OpenAI Agents SDK Tracing 是 SDK 特定能力，不能泛化为所有 Agent Framework 的默认行为。
+- [ ] 证据模型、假设状态、指标和验收标准均为本文提出的应用层工程方案，不是 MCP 或 OTel 强制规范。
+- [ ] 所有示例时间线、Incident ID、Evidence ID 和服务名均为虚构演示数据。
+- [ ] 生产环境的执行权限、审批责任和变更流程必须由实际组织制度确认。
+
+## 系列收束
+
+Production-Grade AI Agent Engineering 六篇从 MCP 架构、工具治理、可靠性、安全、生命周期治理，最终落到 AI SRE 的只读调查与人工决策。
+
+这六篇共同表达一个原则：**Agent 可以成为生产系统的一等参与者，但必须像其他生产组件一样接受权限、可靠性、兼容性、可观测性和审计治理。**
