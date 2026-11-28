@@ -1,0 +1,476 @@
+---
+title: "MCP 安全纵深防御：从 OAuth 2.1 到 Tool-level Policy、Prompt Injection 与 Audit"
+date: '2026-11-28'
+tags: ["MCP", "AI Agent", "安全"]
+categories: ["AI Agent"]
+draft: false
+summary: "把内部 API 包装成 MCP Tool，只解决了 Agent 如何调用系统的问题，并没有回答一个更重要的问题：当模型被误导、工具定义被污染、Token 泄漏或第三方 Server 被攻陷时，系统如何确保它仍然只能做被授权的事？"
+authors:
+  - default
+---
+
+## 一、素材推荐与研究结论
+
+### 1. MCP 官方 Security Best Practices（2026-07-28）
+- 来源：https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/docs/2026-07-28/tutorials/security/security_best_practices.mdx
+- 核心观点：MCP 安全不仅是 OAuth 登录，还涉及 Confused Deputy、Token Passthrough、SSRF、状态句柄劫持等跨边界风险。官方明确禁止服务器接受或转发并非签发给自身的 Token。
+- 写作角度：把 MCP Server 视为安全边界中的 Resource Server / Policy Enforcement Point，而不是把模型请求转发给下游 API 的薄代理。
+- 可信度与提醒：MCP 官方仓库，按 2026-07-28 文档基线核验；具体 SDK 是否已完整实现这些防护，需要逐个版本检查。
+
+### 2. MCP Authorization Specification + IETF RFC 9700
+- MCP 规范：https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/basic/authorization/index.mdx
+- OAuth 安全 BCP：https://www.rfc-editor.org/rfc/rfc9700.html
+- 核心观点：受保护的 HTTP MCP Server 扮演 OAuth 2.1 Resource Server；必须验证 Token 的有效性和目标受众；使用 Protected Resource Metadata（RFC 9728）进行发现；2026-07-28 规范将 Dynamic Client Registration 降为兼容性机制，优先转向 Client ID Metadata Documents。
+- 写作角度：说明身份认证、Token Audience、Scope 与 Tool-level Authorization 的分层关系；OAuth Scope 不是业务资源级授权的替代品。
+- 可信度与提醒：MCP 官方协议 + IETF 标准。RFC 9700 是 OAuth 2.0 Security Best Current Practice（2025-01），不是 MCP 规范，也不要将 OAuth 2.1 Draft 误写成已发布 RFC。
+
+### 3. MCP 官方 Local Server Security
+- 来源：https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/docs/2026-07-28/tutorials/security/local-server-security.mdx
+- 核心观点：stdio MCP Server 是被 Host 启动的普通子进程；它通常继承用户权限、环境变量、文件访问能力和出站网络能力。stdio 本身不是 Sandbox，也不提供客户端与服务器之间的进程隔离。
+- 写作角度：区分 Remote HTTP MCP 与 Local stdio MCP 的威胁模型；通过容器、最小挂载、独立凭据、网络 Egress Policy 和版本固定控制本地 Server 的 Blast Radius。
+- 可信度与提醒：MCP 官方运维安全指南。它描述的是本地进程安全，不应被误用为远程 MCP 的完整安全模型。
+
+### 4. OWASP MCP Top 10 Beta + OWASP LLM01:2026
+- MCP Top 10：https://owasp.org/projects/mcp-top-10
+- Prompt Injection：https://genai.owasp.org/llm2026/llm012026-prompt-injection/
+- 核心观点：MCP Top 10 Beta 覆盖 Token/Secret 泄漏、权限范围膨胀、Tool Poisoning、供应链、命令执行、上下文 Prompt Injection、认证授权不足、审计不足、Shadow MCP Server 和 Context Over-sharing。OWASP LLM01:2026 强调模型无法在架构层可靠地区分指令与数据，Prompt Injection 的防御必须以架构约束和权限收敛为主。
+- 写作角度：用威胁清单建立覆盖面，再把每项风险映射到确定性的应用层控制、运行时隔离和审计证据。
+- 可信度与提醒：OWASP MCP Top 10 页面当前仍标注 Beta / Pilot，不能称为最终稳定标准；LLM01:2026 是 OWASP GenAI 项目风险分类，不是 MCP 协议规范。
+
+### 5. Python MCP SDK DNS Rebinding 安全公告（CVE-2025-66416）
+- 来源：https://github.com/advisories/GHSA-9h52-p55h-vw2f
+- 核心观点：GitHub Reviewed Advisory 记录了 Python MCP SDK 在特定未认证本地 HTTP 配置下的 DNS Rebinding 风险；受影响版本为 mcp &lt; 1.23.0，修复版本为 1.23.0。攻击者可诱导浏览器向本地 MCP Server 发请求，进而调用其暴露的工具。
+- 写作角度：用真实安全公告说明 Host / Origin 校验、localhost 绑定、认证和网络隔离不能被忽略。
+- 可信度与提醒：GitHub Reviewed Security Advisory，适合作为历史漏洞案例；1.23.0 是该公告的修复边界，不代表当前最新版本。部署前必须核对自己实际使用的 SDK、Transport 和配置路径。
+
+## 二、摘要
+
+把内部 API 包装成 MCP Tool，只解决了 Agent 如何调用系统的问题，并没有回答一个更重要的问题：当模型被误导、工具定义被污染、Token 泄漏或第三方 Server 被攻陷时，系统如何确保它仍然只能做被授权的事？
+
+MCP 的生产安全不能寄希望于 System Prompt，也不能把 OAuth 登录等同于业务授权。一个可靠的设计至少需要五个互相独立的控制面：
+
+1. 身份与 Token 验证：确认请求来自谁、Token 为谁签发、能访问哪个 MCP Resource。
+2. Tool-level Policy：确认该 Principal 能否对当前 Tenant、Resource 和 Action 执行这次操作。
+3. Prompt Injection Containment：把外部内容视为不可信数据，阻断模型输出直接变成高权限副作用。
+4. Runtime / Secret Isolation：让 Server 只获得完成任务所需的文件、凭据和网络能力。
+5. Audit & Incident Response：记录谁在何时通过哪个 Tool 对什么资源做了什么决定，并能重建事件。
+
+本文以 MCP Specification 2026-07-28 为协议基线，区分协议 MUST、OWASP 风险建议和应用层工程设计，并给出可运行的 Tool Policy 最小示例。
+
+## 三、先建立威胁模型：MCP 不只是一个 HTTP Endpoint
+
+MCP 系统的攻击面至少包含六个入口：
+
+| 攻击面 | 典型风险 | 主要控制 |
+|---|---|---|
+| MCP Client / Host | 客户端 Token、配置或模型上下文泄漏 | 客户端安全、凭据隔离、设备治理 |
+| MCP Server | 身份伪造、越权、Token Passthrough | OAuth 验证、Policy Engine |
+| Tool Catalog | Tool Poisoning、Schema/Rug Pull | 来源审核、版本固定、Schema Diff |
+| Prompt / Resource / Tool Result | Indirect Prompt Injection、Context Over-sharing | 来源标记、最小上下文、确定性执行策略 |
+| Runtime / Dependency | 命令执行、供应链投毒、SSRF | Sandbox、SBOM、Egress Policy |
+| Downstream API / Data | 跨租户读取、越权写入、重复副作用 | 资源级授权、事务与业务审计 |
+
+必须明确一个边界：MCP Protocol 负责定义交互协议，不会自动替业务系统完成对象级授权、数据隔离、命令沙箱和审计留存。
+
+安全设计应从“模型可能做错、输入可能恶意、Tool 可能被替换”出发，而不是假设模型总能遵守提示词。
+
+## 四、五层纵深防御架构
+
+```text
+User / Agent / MCP Client
+          |
+          v
++---------------------------+
+| 1. Identity & Transport   |
+| OAuth / Token / Audience  |
++---------------------------+
+          |
+          v
++---------------------------+
+| 2. Tool Policy Engine     |
+| Principal / Tenant       |
+| Resource / Action / Risk |
++---------------------------+
+          |
+          v
++---------------------------+
+| 3. Approval & Intent Gate |
+| Human Approval / Limits  |
++---------------------------+
+          |
+          v
++---------------------------+
+| 4. Isolated Executor      |
+| Secret / Network / FS    |
+| Downstream Credentials   |
++---------------------------+
+          |
+          v
++---------------------------+
+| 5. Audit & Response       |
+| Decision / Trace / Result|
++---------------------------+
+```
+
+五层不能互相替代。OAuth 认证成功，不代表 Tool 调用合法；模型认为操作合理，不代表业务授权成立；容器隔离，也不能替代资源级权限检查。
+
+### 1. 身份认证：Remote HTTP 与 Local stdio 必须分开处理
+
+对于受保护的 HTTP MCP Server，2026-07-28 Authorization Specification 定义了 OAuth 2.1 资源服务器模型：
+
+- MCP Server 是 OAuth Resource Server，验证客户端带来的 Access Token。
+- 使用 OAuth 2.0 Protected Resource Metadata（RFC 9728）公布授权服务器信息。
+- 每个 HTTP 请求都必须携带 Authorization Header；不能把 Access Token 放在 URL Query String。
+- Server 必须验证 Token 有效性、过期时间、签发者及目标受众；Token 必须是为当前 MCP Resource 签发的。
+- Token 不属于当前 MCP Server 的受众时，必须拒绝；不能接受后再转发给下游 API。
+- 2026-07-28 规范将 Dynamic Client Registration 降为兼容性机制，优先支持 Client ID Metadata Documents。
+
+一个常见错误是把客户端发给 MCP Server 的 Token 原样转发给 GitHub、数据库或其他 API。这是 Token Passthrough Anti-pattern，可能引发 Confused Deputy：下游系统误以为 Token 是为自己签发或已经经过正确验证。
+
+正确方式是：
+
+1. 验证发给 MCP Server 的 Token；
+2. 从可信身份上下文中取得 Principal；
+3. 按授权模型为下游 API 获取独立、受限的凭据，或使用受控的 Service Identity；
+4. 在业务层保留调用者身份和审计关联。
+
+OAuth Scope 应遵循最小权限。RFC 9700 也建议限制 Access Token 的权限，并尽可能绑定到特定 Resource Server。
+
+对于本地 stdio Server，情况不同：stdio 通常是 Host 启动的普通子进程，双方处于同一操作系统信任域。协议和 SDK 不会把这个子进程自动变成 Sandbox。因此，本地 Server 的安全重点是进程权限、依赖来源、凭据注入和文件/网络隔离，而不是把远程 HTTP OAuth 流程机械套用到 stdio。
+
+### 2. Tool-level Authorization：Scope 不等于业务授权
+
+OAuth Scope 只能提供一层粗粒度权限。例如 shipment:write 并不能回答：
+
+- 当前用户是否属于这个 Tenant？
+- 他是否能修改这条 Shipment？
+- 是否允许把状态从 delivered 改回 in_transit？
+- 当前操作是否需要人工审批？
+- Tool 是否能访问其他部门的数据？
+
+所以每次 Tool Call 都应由服务端 Policy Engine 做资源级检查：
+
+**Principal + Tenant + Resource + Action + Context → Decision**
+
+不要把用户 ID、Tenant ID 或权限等级直接信任为模型传入的参数。资源归属应从可信数据库或授权服务查询。
+
+建议先定义一份明确的 Tool Policy：
+
+| Tool | Scope | 资源边界 | 风险 | 额外控制 |
+|---|---|---|---|---|
+| shipment.search | shipment:read | 当前 Tenant | Read | 限制字段与结果数 |
+| shipment.get | shipment:read | 当前 Tenant | Read | 对象级授权 |
+| shipment.update_status | shipment:write | 当前 Tenant | Write | 状态机校验、审批 |
+| credential.rotate | credential:admin | 指定 Credential | High | 双人审批、审计 |
+| cluster.deploy | deploy:prod | 指定 Cluster / Namespace | Critical | 人工审批、变更窗口 |
+
+### 3. Prompt Injection：不要把安全寄托在 System Prompt
+
+Prompt Injection 可以来自：
+
+- 用户直接输入；
+- 网页、邮件、工单、PDF 和代码仓库；
+- MCP Resource 和 Tool Result；
+- Tool Name / Description / Schema；
+- Agent Memory、RAG 文档和其他 Agent 的消息。
+
+模型无法在架构层可靠地区分所有指令与数据。即使在 System Prompt 中声明“忽略网页里的指令”，也不能把它当作权限边界。
+
+更可靠的设计是：
+
+1. 所有外部内容携带来源和信任级别，不能自动提升为系统指令。
+2. Tool Handler 对每次请求重新验证 Principal、Scope、Tenant 和 Resource。
+3. 模型只能提出结构化 Action Proposal，不能持有数据库管理员或云平台的长期凭据。
+4. 对删除、付款、部署、外发消息、权限变更等高影响操作，要求可信 Approval Service 验证人工审批。
+5. 对 Tool Catalog 建立版本和 Schema Hash；定义变化时触发重新审查，而不是只在首次安装时信任。
+6. 对 Tool Output 做结构化校验、长度限制和敏感字段脱敏。
+
+提示词可以降低模型误用概率，但不能替代执行层的确定性控制。
+
+### 4. Secrets 与 Runtime：缩小被攻陷后的 Blast Radius
+
+本地 Server 尤其容易被低估。stdio MCP Server 作为普通子进程启动后，可能继承 Shell 环境变量，读取当前用户能访问的文件，并主动连接外部网络。
+
+建议采用以下基线：
+
+- 每个 Server 使用独立、短期、最小 Scope 的凭据，不共享个人全局 Token。
+- 长期 Secrets 放入 Secret Manager 或操作系统密钥存储，避免写进明文 MCP Config、README 或日志。
+- 容器只挂载必要目录，尽可能 Read-only；不挂载整个 Home、SSH、Cloud Credential 目录。
+- 无需联网的 Server 禁止 Egress；需要访问下游的 Server 使用明确的目标 Allowlist。
+- 固定包版本和镜像 Digest，保留 SBOM / Provenance；定期检查依赖和维护者变化。
+- Remote Server 需要 TLS、认证、Host / Origin 校验、速率限制和网络策略。
+
+MCP 官方 Local Server Security 指南明确指出：容器不是不可突破的边界，但它能移除本地 Server 对用户文件、Keychain 和整个环境的默认访问。隔离的价值是控制失陷后的成本，而不是证明代码绝对可信。
+
+### 5. Audit：必须能够重建一次 Tool Call
+
+只记录“Agent 调用了某个 Tool”远远不够。建议每次调用至少生成一条结构化事件：
+
+```json
+{
+  "event_type": "mcp.tool.authorization",
+  "timestamp": "2026-11-27T08:00:00Z",
+  "trace_id": "trace-example",
+  "request_id": "request-example",
+  "principal_id": "user-123",
+  "tenant_id": "tenant-a",
+  "client_id": "agent-host",
+  "server_id": "shipment-mcp",
+  "tool_name": "shipment.update_status",
+  "resource_ref": "shipment/S-1001",
+  "decision": "DENY",
+  "reason_code": "INSUFFICIENT_SCOPE",
+  "policy_version": "2026-11-27.1",
+  "tool_schema_hash": "sha256:...",
+  "result_class": "authorization_error"
+}
+```
+
+这只是字段示例，不是实测日志。
+
+审计日志至少应满足：
+
+- Append-only 或具备防篡改留存能力；
+- 能关联 Trace、Tool Call、业务 Operation 和下游请求；
+- 记录 Policy Version、Tool Schema Version 和授权决策；
+- 对拒绝、异常、审批、权限变化和工具定义变化单独告警；
+- 不记录 Bearer Token、Refresh Token、Private Key；
+- 不默认存储完整 Prompt、敏感 Tool Result 或个人数据；确需留存时要有明确目的、脱敏策略和 Retention。
+
+审计目标不是把所有上下文永久保存，而是在保护隐私的同时，保留足够的证据回答“谁、何时、通过什么权限、对哪个资源、执行了什么操作、系统为什么允许或拒绝”。
+
+## 五、一个可运行的 Tool Policy 最小示例
+
+下面用 Python 标准库展示应用层授权边界。它不是 MCP Python SDK API，也不替代 OAuth Token Verification；真实部署应在 MCP Handler 调用业务逻辑之前执行。
+
+```python
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Principal:
+    subject: str
+    tenant_id: str
+    scopes: frozenset[str]
+    roles: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ToolPolicy:
+    required_scopes: frozenset[str]
+    allowed_roles: frozenset[str]
+    approval_required: bool = False
+
+
+POLICIES = {
+    "shipment.search": ToolPolicy(
+        required_scopes=frozenset({"shipment:read"}),
+        allowed_roles=frozenset({"operator", "auditor"}),
+    ),
+    "shipment.update_status": ToolPolicy(
+        required_scopes=frozenset({"shipment:write"}),
+        allowed_roles=frozenset({"dispatcher"}),
+        approval_required=True,
+    ),
+    "cluster.deploy": ToolPolicy(
+        required_scopes=frozenset({"deploy:prod"}),
+        allowed_roles=frozenset({"release_manager"}),
+        approval_required=True,
+    ),
+}
+
+
+def authorize(
+    principal: Principal,
+    tool_name: str,
+    resource_tenant_id: str,
+    approval_verified: bool = False,
+) -> None:
+    policy = POLICIES.get(tool_name)
+    if policy is None:
+        raise PermissionError("UNKNOWN_TOOL")
+
+    # resource_tenant_id 必须来自可信业务存储，
+    # 不能直接采用模型传入的 tenant_id。
+    if principal.tenant_id != resource_tenant_id:
+        raise PermissionError("CROSS_TENANT_ACCESS")
+
+    if not policy.required_scopes.issubset(principal.scopes):
+        raise PermissionError("INSUFFICIENT_SCOPE")
+
+    if not (policy.allowed_roles & principal.roles):
+        raise PermissionError("ROLE_NOT_ALLOWED")
+
+    # approval_verified 必须来自可信审批服务，
+    # 并绑定 Principal、Tool、Resource、参数摘要和有效期；
+    # 绝不能由模型自己传 true。
+    if policy.approval_required and not approval_verified:
+        raise PermissionError("HUMAN_APPROVAL_REQUIRED")
+
+
+if __name__ == "__main__":
+    user = Principal(
+        subject="user-123",
+        tenant_id="tenant-a",
+        scopes=frozenset({"shipment:read", "shipment:write"}),
+        roles=frozenset({"dispatcher"}),
+    )
+
+    authorize(
+        principal=user,
+        tool_name="shipment.search",
+        resource_tenant_id="tenant-a",
+    )
+
+    print("read access granted")
+
+    try:
+        authorize(
+            principal=user,
+            tool_name="cluster.deploy",
+            resource_tenant_id="tenant-a",
+        )
+    except PermissionError as exc:
+        print("write access denied:", exc)
+```
+
+运行：
+
+```bash
+python policy_demo.py
+```
+
+预期输出：
+
+```text
+read access granted
+write access denied: INSUFFICIENT_SCOPE
+```
+
+这个示例只演示 Policy Decision，不包含 OAuth 验证、数据库资源归属查询和真实审批服务。生产环境应进一步把审批绑定到规范化参数的 Hash、Resource ID、Principal、过期时间和一次性 Nonce，防止审批被重放或移花接木。
+
+## 六、工程权衡：哪些控制应该放在哪里？
+
+| 控制 | 放置位置 | 不应该依赖什么 |
+|---|---|---|
+| Token 验证 | HTTP Auth Middleware | 模型判断 Token 是否可信 |
+| Tenant / Resource 授权 | Tool Handler / Policy Engine | 客户端自报 Tenant ID |
+| 高危操作审批 | Host / Approval Service | Prompt 中的“请先询问用户” |
+| Prompt Injection 缓解 | 数据摄取、上下文构建、执行边界 | 关键词过滤或单条 System Prompt |
+| Secrets | Secret Manager / Runtime | 明文配置、全局 Shell 环境 |
+| 进程隔离 | Container / Sandbox / VM | stdio Transport |
+| 审计 | Server / Business Operation 层 | 只保留模型对话记录 |
+
+### Per-server Auth 与 Per-tool Auth
+
+- 所有 Tool 都敏感：优先在 MCP Endpoint 统一要求认证。
+- 既有公共 Tool 又有受保护 Tool：可以在应用层实施细粒度策略，但必须确保批量请求、不同协议方法和所有执行路径都经过同一授权逻辑。
+- 无论使用哪种方式，Tool Handler 最终都必须检查资源级权限；不能仅依赖 Tool Catalog 是否向模型展示某个 Tool。
+
+### Human-in-the-loop 不能变成每次点击都要审批
+
+审批应按风险分级：
+
+- Read-only：通常不需要逐次审批，但必须控制数据范围。
+- 可逆的低风险写入：可通过 Scope、业务规则和审计控制。
+- 高影响、不可逆或对外可见操作：需要显式审批。
+- 生产部署、密钥轮换、权限授予、批量删除：采用更严格的审批、变更窗口和双人复核。
+
+审批界面必须展示实际将执行的 Tool、目标资源、参数和副作用，而不是只展示模型生成的自然语言摘要。
+
+## 七、常见安全误区
+
+1. **“OAuth 登录成功，Agent 就可以调用所有 Tool。”** 错。认证只确认身份，授权必须继续到 Tool、Tenant 和 Resource。
+2. **“System Prompt 已经禁止泄露数据。”** 错。Prompt Injection 不能靠提示词形成硬安全边界。
+3. **“Tool Description 标记 readOnlyHint，所以它就是只读的。”** 错。提示元数据不是后端授权策略，真正的只读必须由 Handler 和数据层保证。
+4. **“Token 可以直接转发给下游 API，省去一次 OAuth。”** 错。Token Passthrough 会破坏 Audience Boundary 和审计责任链。
+5. **“stdio 是本地协议，所以本地 Server 天然安全。”** 错。它是普通子进程，可能继承用户的全部文件和环境权限。
+6. **“容器化就已经解决 MCP 安全。”** 错。容器仍需要最小挂载、非 Root、Capabilities 限制、网络策略和镜像供应链治理。
+7. **“安装时审查过一次 Tool 就够了。”** 错。Tool Description 和 Schema 可能在后续版本变化，需要持续比对。
+8. **“日志越完整越安全。”** 错。把 Token、完整 Prompt 和敏感业务结果全部写入日志，会制造新的数据泄露面。
+
+## 八、生产落地路线
+
+### Phase 1：资产盘点
+- 建立 MCP Server / Client / Tool 清单；
+- 标记 Owner、来源、版本、Transport、数据分类和下游依赖；
+- 区分 Local stdio 与 Remote HTTP；
+- 识别未审批的 Shadow MCP Server。
+
+### Phase 2：身份与授权
+- Remote Server 接入 OAuth 2.1 资源服务器模型；
+- 校验 Token Audience、Issuer、Expiry、Scope；
+- 禁止 Token Passthrough；
+- 建立 Tool-level Policy 和 Tenant / Resource 级授权；
+- 对高风险 Tool 建立审批机制。
+
+### Phase 3：运行时与供应链
+- 固定依赖和镜像版本，建立 SBOM；
+- 本地 Server 使用独立低权限身份和容器隔离；
+- 配置最小文件挂载、Secrets 和 Egress Allowlist；
+- 验证 Host / Origin、DNS Rebinding、SSRF 和 Redirect 处理。
+
+### Phase 4：审计与持续验证
+- 统一 Tool Call Audit Event；
+- 记录 Policy / Schema 版本；
+- 建立 Tool Catalog Drift 检测；
+- 用授权测试验证跨 Tenant、Scope Escalation、Replay、Prompt Injection 和敏感数据访问；
+- 在发布前执行安全回归和人工复核。
+
+## 九、发布前安全验收清单
+
+- [ ] 未认证请求不能调用受保护的 Remote MCP Tool
+- [ ] 错误 Audience / Issuer / 过期 Token 会被拒绝
+- [ ] Token 不出现在 URL、普通日志和 Tool Result
+- [ ] MCP Server 不接受或转发为其他 Resource 签发的 Token
+- [ ] 同一 Principal 不能跨 Tenant 访问 Resource
+- [ ] 缺少 Tool Scope 或 Role 时返回明确的 Deny
+- [ ] 高风险审批绑定真实参数、资源、操作者和有效期
+- [ ] 恶意网页、邮件、Tool Result 中的指令不能绕过 Policy Engine
+- [ ] Tool Description / Schema 变化会触发审查或重新授权
+- [ ] 本地 Server 不继承不必要的全局 Secrets
+- [ ] 容器不挂载整个 Home / SSH / Cloud Credential 目录
+- [ ] Host / Origin / DNS Rebinding 防护经过版本和配置验证
+- [ ] OAuth Discovery / Redirect 不可访问未授权内网和云元数据地址
+- [ ] 审计日志可关联 Principal、Tool、Resource、Policy Version 和 Trace
+- [ ] 日志不包含明文 Token、Refresh Token 或不必要的敏感 Prompt
+- [ ] 已验证异常拒绝、审批、告警和事件响应流程
+
+## 结语：把模型从安全边界中移出去
+
+MCP Server 的安全目标不是让模型永远不犯错，而是让模型即使犯错，也无法越过业务系统真正的授权边界。
+
+OAuth 解决“你是谁、Token 发给谁”；Policy Engine 解决“你能对哪个资源做什么”；Runtime Isolation 解决“组件失陷后最多能影响什么”；Human Approval 解决“高影响操作是否需要人承担明确责任”；Audit 则解决“事后能否还原发生了什么”。
+
+**我的建议是：不要先建设一个更复杂的 Prompt Firewall。先把身份、资源级授权、最小凭据、执行隔离和可审计性做成不可绕过的执行路径。**
+
+下一篇将进入 MCP 生命周期治理：Tool Schema 如何版本化、客户端如何兼容、协议如何演进，以及如何把安全策略和可观测性纳入持续发布流程。
+
+---
+
+## 发布前人工核验与未验证假设
+
+- [ ] 对照 MCP Specification 2026-07-28 再核验 OAuth 2.1、Protected Resource Metadata、CIMD 与 DCR 的 MUST / SHOULD 级别
+- [ ] 选择实际使用的 MCP SDK，核验 Token Audience / Issuer / Scope 的具体实现，不把协议要求等同于 SDK 已自动实现
+- [ ] 在 Staging 验证 Token Passthrough 被拒绝，且下游使用独立受限凭据
+- [ ] 验证 Tool-level Policy 覆盖所有 Handler、批量请求和异步任务路径
+- [ ] 验证审批记录绑定 Principal、Resource、参数摘要、有效期和一次性 Nonce
+- [ ] 用恶意网页、邮件、Issue、Tool Description 和 Tool Result 测试间接 Prompt Injection
+- [ ] 核验 Tool Schema Hash / Catalog Drift 的实现与告警
+- [ ] 验证 Local stdio Server 的容器挂载、用户权限、Secrets 和网络 Egress
+- [ ] 核验 DNS Rebinding 公告对应的实际 SDK 版本和 Transport；不要把历史修复版本写成当前最新版
+- [ ] 核验 OWASP MCP Top 10 当前仍为 Beta / Pilot，不能描述成最终标准
+- [ ] 检查审计字段、敏感数据脱敏、日志保留期和访问权限
+- [ ] 所有安全测试只针对自有或明确获准的 Staging 环境
+
+## 参考资料
+1. MCP Security Best Practices（2026-07-28）：https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/docs/2026-07-28/tutorials/security/security_best_practices.mdx
+2. MCP Authorization Specification（2026-07-28）：https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/basic/authorization/index.mdx
+3. IETF RFC 9700 — Best Current Practice for OAuth 2.0 Security（2025-01）：https://www.rfc-editor.org/rfc/rfc9700.html
+4. MCP Local Server Security（2026-07-28）：https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/docs/2026-07-28/tutorials/security/local-server-security.mdx
+5. OWASP MCP Top 10（当前 Beta / Pilot）：https://owasp.org/projects/mcp-top-10
+6. OWASP LLM01:2026 Prompt Injection：https://genai.owasp.org/llm2026/llm012026-prompt-injection/
+7. GitHub Advisory GHSA-9h52-p55h-vw2f / CVE-2025-66416：https://github.com/advisories/GHSA-9h52-p55h-vw2f
+8. BlogPress 已收录素材《MCP Security in Practice: Prompt Injection, Least Privilege, and Audit Logs》：https://dev.to/jeff_pdc/mcp-security-in-practice-prompt-injection-least-privilege-and-audit-logs-3k41
+
+**研究边界（2026-11-27）**：协议要求以 MCP 2026-07-28 版本为准；OAuth 安全补充以 IETF RFC 9700 为准；OWASP MCP Top 10 仍是 Beta / Pilot；GitHub Advisory 是特定历史版本和配置的漏洞记录。代码示例是应用层策略演示，不是 MCP SDK 的官方 API，也不构成完整认证系统。
