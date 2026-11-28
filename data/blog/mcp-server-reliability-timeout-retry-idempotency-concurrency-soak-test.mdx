@@ -1,0 +1,696 @@
+---
+title: "MCP Server 可靠性工程：超时、重试、幂等、并发与 Soak Test"
+date: '2026-11-28'
+tags: ["MCP", "AI Agent", "可靠性"]
+categories: ["AI Agent"]
+draft: false
+summary: "MCP Server 的可靠性不能只靠 HTTP Timeout，也不能靠失败时多 Retry 几次。生产级 MCP Server 至少要守住四个契约："
+authors:
+  - default
+---
+
+## 结论先行
+
+MCP Server 的可靠性不能只靠 HTTP Timeout，也不能靠失败时多 Retry 几次。生产级 MCP Server 至少要守住四个契约：
+
+1. **请求生命周期可控**：超时、取消、断连后，服务端停止不再需要的计算并释放资源。
+2. **副作用可重放**：调用方不知道第一次是否成功时，重试不会重复扣款、创建或触发外部动作。
+3. **并发写入不丢失**：两个 Agent 同时修改同一对象时，不会悄悄覆盖彼此更新。
+4. **长期运行可验证**：并发、重启、滚动发布和持续负载下，延迟、错误率、内存、文件描述符和后台任务不会逐渐失控。
+
+核心边界是：**MCP 负责请求与工具调用协议；业务副作用的幂等、事务、并发控制和恢复语义，必须由 Tool Handler 与下游业务系统实现。**
+
+本文结合 BlogPress 已收集的故障案例、MCP 2026-07-28 规范、AWS 分布式系统实践，以及 mcpload 的测试能力，整理一套可落地的方法。
+
+## 一、为什么“手工调用成功”不代表 MCP Server 可靠
+
+手工测试通常是启动一个 Client、执行 tools/list、调用一两个简单 Tool、看见返回结果，然后认为 Server 可以交付。
+
+真实 Agent 流量则不同：
+
+- 多个 Agent 同时发起请求；
+- 一个 Agent 并行调用多个 Tool；
+- Tool 内部继续访问数据库、HTTP API、消息队列或子进程；
+- 用户随时可能取消任务；
+- Agent、SDK、HTTP Client、Queue 和 Worker 可能各自触发重试；
+- Server 可能在调用中途重启；
+- 下游操作已经成功，但 MCP 响应可能丢失。
+
+因此，可靠性测试不能只验证响应是不是 200，而要验证**真实业务状态是否符合调用方意图**。
+
+| 故障 | 表面现象 | 真正的问题 |
+|---|---|---|
+| 超时后重试 | Tool 返回 timeout | 第一次可能已经产生副作用 |
+| 并发覆盖 | 两次写入都返回 success | 后一次覆盖前一次修改 |
+| 取消后残留 | Client 已停止等待 | 子进程、查询或后台任务仍在运行 |
+| 长稳退化 | 刚启动时正常 | 内存、Session、FD 或延迟随时间增长 |
+
+这四类问题分别对应请求生命周期、操作语义、并发一致性和容量稳定性，不能用一个 Retry Middleware 解决。
+
+## 二、先区分 Timeout、Cancellation 和 Operation Outcome
+
+### 1. Timeout 只描述调用方等待了多久
+
+假设 Agent 调用付款 Tool：
+
+1. MCP Server 收到请求；
+2. Server 调用支付服务；
+3. 支付服务完成扣款；
+4. Server 等待响应时网络中断；
+5. Client 等待超时。
+
+Client 知道的是：**我没有在截止时间内收到响应。**
+
+它并不知道请求是否到达 Server、下游是否已经执行、数据库是否已经 Commit、外部支付是否已经成功，或者 Server 是否仍在处理。
+
+所以不能把 Timeout 直接解释成 Operation Failed。
+
+BlogPress 收录的近期案例《Your AI Agent Retried the Tool Call. The First One Had Already Succeeded》展示了这个问题：支付成功，但响应丢失，Agent 将 Timeout 当成失败，再次调用后产生重复扣款。
+
+### 2. MCP Cancellation 是取消请求，不是分布式事务回滚
+
+MCP 2026-07-28 Cancellation 规范规定了不同传输方式的取消信号：
+
+- Streamable HTTP：关闭该请求的响应流，Server 必须将 Client 断连视为该请求的取消；
+- stdio：Client 发送 notifications/cancelled，并引用原请求 ID；
+- 实现应为请求设置 Timeout；超时后应取消请求并停止等待；
+- Server 收到取消信号后应停止处理、释放关联资源，并且不再为被取消的请求发送响应；
+- 网络延迟可能导致取消信号到达时请求已经完成，因此双方必须处理竞态。
+
+规范允许无法取消或已经完成的请求被忽略。取消不是保证回滚的事务协议。
+
+官方规范：
+https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/basic/patterns/cancellation.mdx
+
+**取消一个 Tool Call，不代表已提交的数据库事务、已发出的邮件或已完成的支付会自动撤销。**
+
+必须区分两种状态：
+
+- Request Lifecycle：Client 是否还在等待、Server 是否还在执行；
+- Business Operation Lifecycle：业务操作是否已提交、是否仍在处理中、最终结果是否未知。
+
+Go MCP SDK 的 Lifecycle 文档还说明：Client 发送取消通知后，不保证 Server 已经观察到该通知。SDK 的调用取消与 Server 侧真正停止执行之间仍然存在竞态。
+
+官方 SDK 文档：https://go.sdk.modelcontextprotocol.io/protocol/
+
+### 3. 为每个 Tool Call 设计 Deadline Budget
+
+不要只在最外层设置 30 秒 Timeout，然后让所有下游调用无限等待。建议将 Deadline 从外向内传递，并为清理与返回结果留出时间。
+
+以下数字只是演示预算，不是通用标准：
+
+| 层级 | Deadline 示例 | 责任 |
+|---|---:|---|
+| Agent Host | 15s | 整个 Tool Call 的等待上限 |
+| MCP Gateway | 13s | 鉴权、路由、响应封装 |
+| Tool Handler | 11s | 业务逻辑与结果构造 |
+| Downstream API | 8s | 外部依赖调用 |
+| Cleanup Reserve | 2s | 释放资源、记录状态、整理响应 |
+
+原则：
+
+- 子调用的 Deadline 不应超过父调用剩余时间；
+- 不要让下游 SDK 的默认重试突破总 Deadline；
+- 收到取消信号后，将取消传播到数据库查询、HTTP 请求和子进程；
+- 对支持 Progress 的长任务，可以调整等待策略，但仍要保留绝对最大 Deadline；
+- 对已经提交的业务操作，取消只影响后续处理和资源占用，不代表回滚。
+
+### 4. 代码示例：让取消信号真正抵达业务逻辑
+
+下面用 Go Context 展示一个简化的 Tool Handler：
+
+```go
+func RunReport(ctx context.Context, req ReportRequest) error {
+    queryCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+    defer cancel()
+
+    rows, err := db.QueryContext(
+        queryCtx,
+        "SELECT id, status FROM shipments WHERE created_at >= $1 LIMIT $2",
+        req.Since,
+        req.Limit,
+    )
+    if err != nil {
+        return fmt.Errorf("query report: %w", err)
+    }
+    defer rows.Close()
+
+    return writeReport(queryCtx, rows)
+}
+```
+
+关键不是代码本身，而是 Context 必须贯穿整个调用链。
+
+如果 Handler 启动 Shell、Python Worker 或其他子进程，Context 取消还需要触发进程组清理。只关闭 HTTP Response 或取消一个 Go Context，并不能保证外部进程已经退出。
+
+发布前至少验证：
+
+- 请求取消后，数据库查询是否停止；
+- HTTP Client 是否关闭连接或中止请求；
+- 子进程及其孙进程是否退出；
+- Goroutine、连接池、临时文件和文件描述符是否释放；
+- 已经 Commit 的业务操作是否能被正确查询到最终状态。
+
+## 三、Retry：不要把所有错误都当成瞬时故障
+
+重试本身不是可靠性。**可控、可解释、不会放大副作用的重试才是可靠性。**
+
+### 1. 先建立错误分类
+
+| 错误类别 | 例子 | 默认处理 |
+|---|---|---|
+| Validation | 参数缺失、格式错误 | 不重试 |
+| Authentication / Authorization | Token 无效、无权限 | 不重试 |
+| Business Rejection | 状态转换不允许 | 不重试 |
+| Rate Limited | 429、明确限流 | 按 Retry-After 与预算重试 |
+| Transient Dependency | 短暂网络错误、服务不可用 | 有条件重试 |
+| Timeout / Unknown Outcome | 请求超时，但可能已 Commit | 先查询或使用同一 Idempotency Key |
+| Conflict | Version 不匹配 | 重新读取并重新计算，不直接原样重试 |
+| Internal Permanent Error | Schema 不兼容、配置错误 | 失败并告警 |
+
+HTTP 500 不一定意味着没有产生副作用。下游可能已经完成操作，只是在生成响应时失败。
+
+### 2. 避免多层 Retry 相乘
+
+AI Agent 系统通常存在多个重试层：
+
+| 层级 | 可能触发重试的原因 |
+|---|---|
+| Model | 看见错误后重新规划并调用 Tool |
+| Agent Framework | 自动 Retry Tool Call |
+| MCP Executor | Tool 执行异常 |
+| HTTP Client | 网络或连接错误 |
+| Queue | 消息未 Ack |
+| Worker | 进程崩溃后重新消费 |
+
+如果每一层最多重试 3 次，多个层级叠加后，下游实际收到的请求数可能远高于 3 次。
+
+Azure Architecture Center 将级联 Retry 和重复 Retry 逻辑列为需要避免的反模式；AWS 的 Retry with Backoff 也强调幂等性与退避策略。
+
+- https://learn.microsoft.com/en-us/azure/architecture/best-practices/transient-faults
+- https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/retry-backoff.html
+
+建议：
+
+- 为每类操作明确唯一的 Retry Owner；
+- 设定最大尝试次数和总 Retry Budget；
+- 使用 Exponential Backoff + Jitter；
+- 遵守下游服务的 Retry-After；
+- 使用 Circuit Breaker 避免持续打击故障依赖；
+- Retry 必须受原始 Deadline 约束；
+- 对未知结果的写操作，不得创建一个新的业务操作再试一次。
+
+示例：
+
+```python
+import random
+
+def retry_delay(attempt: int) -> float:
+    base = 0.5
+    cap = 20.0
+    ceiling = min(cap, base * (2 ** attempt))
+    return random.uniform(0, ceiling)
+```
+
+这只是 Full Jitter 的简化示例。生产环境还需要最大尝试次数、总时间预算、并发上限和错误分类。
+
+## 四、Idempotency：让同一个业务意图可以安全重放
+
+### 1. Tool Call ID 不等于 Operation ID
+
+一个用户意图可能触发多个 Tool Call。第一次调用超时后，Agent 重新规划，第二次调用可能产生新的 JSON-RPC Request ID 和 Tool Call ID。
+
+从协议层看，这是新的请求；从业务层看，它可能仍然是同一个创建工单的意图。
+
+建议明确区分：
+
+| 标识 | 语义 |
+|---|---|
+| conversation_id | 对话 |
+| task_id | Agent 任务 |
+| request_id | 一次 JSON-RPC 请求 |
+| tool_call_id | 一次模型工具调用 |
+| operation_id | 一次业务操作意图 |
+| attempt_id | 一次实际执行尝试 |
+| provider_reference | 下游系统的业务凭据 |
+
+**Idempotency Key 必须绑定业务操作，而不是简单绑定某次模型调用。**
+
+MCP 规范定义了请求 ID 和工具调用协议，但业务操作的幂等语义需要由应用层实现。
+
+官方 Tools 规范：
+https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/server/tools.mdx
+
+### 2. Operation Ledger：为每个业务操作建立持久化账本
+
+对于有副作用的 Tool，建议维护一张操作表：
+
+```sql
+CREATE TABLE tool_operations (
+    tenant_id        TEXT NOT NULL,
+    tool_name        TEXT NOT NULL,
+    idempotency_key  TEXT NOT NULL,
+    request_hash     TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    result_json      JSONB,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    PRIMARY KEY (tenant_id, tool_name, idempotency_key),
+
+    CHECK (
+      status IN (
+        'IN_PROGRESS',
+        'SUCCEEDED',
+        'REJECTED',
+        'OUTCOME_UNKNOWN'
+      )
+    )
+);
+```
+
+关键约束：
+
+- 同一个 Tenant、Tool 和 Idempotency Key 只能对应一个逻辑操作；
+- 相同 Key、相同 Request Hash：返回原操作状态或原结果；
+- 相同 Key、不同 Request Hash：拒绝请求，不能静默覆盖原操作；
+- IN_PROGRESS：返回原 Operation ID 和当前状态，不创建第二个操作；
+- OUTCOME_UNKNOWN：进入查询或对账流程，不盲目重新执行。
+
+### 3. 推荐执行流程
+
+```text
+Tool Call
+   |
+   v
+Validate Identity + Scope
+   |
+   v
+Resolve Stable Operation ID
+   |
+   v
+Insert Operation Record
+   |
+   +-- Key exists, hash differs --> REJECTED
+   |
+   +-- Key exists, SUCCEEDED ----> Return Stored Result
+   |
+   +-- Key exists, IN_PROGRESS --> Return Existing Operation
+   |
+   +-- New Key
+          |
+          v
+     Execute Business Operation
+          |
+          +-- Known success --> Persist SUCCEEDED + Result
+          |
+          +-- Known rejection -> Persist REJECTED
+          |
+          +-- Ambiguous result -> OUTCOME_UNKNOWN
+```
+
+对于只涉及一个数据库的短操作，最好让 Operation Record 和业务变更处于同一个 ACID Transaction 中。
+
+对于调用支付平台、物流 API 或其他外部服务的长操作，单个数据库事务无法原子覆盖外部副作用。此时需要：
+
+1. 将 Operation ID 传给支持 Idempotency Key 的下游 Provider；
+2. 使用 Outbox / Worker 保证任务可恢复；
+3. 重试时继续使用同一个下游 Idempotency Key；
+4. 如果下游没有幂等能力，则通过业务查询或 Reconciliation 确认结果；
+5. 无法确认时保持 OUTCOME_UNKNOWN，不要伪装成失败。
+
+AWS Builders' Library 的核心实践是由调用方提供明确的 Client Request Identifier，并将该标识与操作结果持久化；标识记录与业务变更需要满足原子性要求。
+
+https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/
+
+### 4. 不要承诺 Exactly Once
+
+在跨网络、数据库、消息队列和第三方 API 的系统中，不能仅凭 MCP 协议或一个 Idempotency Key 宣称端到端 Exactly Once。
+
+更准确的工程目标是：请求允许重复投递；业务操作具有稳定身份；重复执行不会产生重复副作用；未知结果能够被查询和对账；最终状态可恢复、可审计。
+
+### 5. Tool Result 必须诚实表达未知状态
+
+不要把未知结果伪装成普通失败：
+
+```json
+{
+  "operation_id": "op_01J...",
+  "status": "OUTCOME_UNKNOWN",
+  "retryable": false,
+  "message": "The downstream operation may have committed. Query the existing operation before attempting a new one."
+}
+```
+
+Agent 应当知道：当前无法确认结果，但不允许创建一个新的业务操作来重复执行。
+
+Host / Executor 应将 OUTCOME_UNKNOWN 作为明确的控制状态，而不是仅靠模型从自然语言错误信息中推断。
+
+## 五、并发写入：防止两个 Agent 都成功，却丢失一个更新
+
+BlogPress 收录的另一篇素材描述了典型 Lost Update：
+
+1. Agent A 读取记录，版本为 3；
+2. Agent B 也读取版本 3；
+3. B 修改标签，保存为版本 4；
+4. A 使用旧数据执行全量覆盖；
+5. A、B 都收到成功；
+6. B 的标签更新消失。
+
+这不是 MCP 协议自身可以解决的问题，而是 Tool Handler 与 Backend 的并发一致性问题。
+
+### 1. 使用 Optimistic Concurrency Control
+
+给可修改对象提供 Version：
+
+```sql
+UPDATE shipments
+SET status = :new_status,
+    version = version + 1,
+    updated_at = now()
+WHERE id = :shipment_id
+  AND version = :expected_version
+RETURNING id, status, version;
+```
+
+如果返回 0 行，说明记录版本已经变化，应返回 Conflict，而不是假装更新成功。
+
+### 2. 优先使用 Field Patch，谨慎使用 Full Replace
+
+推荐：
+
+```json
+{
+  "shipment_id": "S-123",
+  "expected_version": 8,
+  "patch": {
+    "status": "in_transit"
+  }
+}
+```
+
+谨慎：
+
+```json
+{
+  "shipment_id": "S-123",
+  "record": {
+    "status": "in_transit",
+    "labels": ["fragile"],
+    "address": "..."
+  }
+}
+```
+
+全量替换更容易覆盖其他 Agent 或用户的并发修改。
+
+### 3. 冲突后的正确行为
+
+- 返回当前 Version 和必要的冲突字段；
+- 要求 Agent 重新读取最新状态；
+- 基于最新状态重新计算修改；
+- 重新提交新的条件写入；
+- 不要把旧的完整对象简单换一个 Version 再提交。
+
+对于不能自动合并的业务字段，应由业务规则或人工确认处理。
+
+MCP Write-Safety Requirements（MWS）0.9 的草案也将 Version Check、Lost Update、幂等、未知结果和写入结果真实性列为重点测试领域。MWS 是独立于 MCP 项目的公开征求意见草案，不是 MCP 官方标准；当前版本的所有要求仍为 draft。
+
+https://github.com/isokron-ai/mcp-write-safety
+
+## 六、Soak Test：让真实的 Agent 流量提前暴露问题
+
+短时间 Load Test 只能回答“瞬间能承受多少请求”，Soak Test 更关注内存、Session、文件描述符和连接是否泄漏，p95 / p99 是否随运行时间恶化，取消的请求是否真的释放资源，以及 Worker 重启后是否重复执行或丢失 Tool Call。
+
+### 1. 先建立测试矩阵
+
+| 测试类型 | 主要验证内容 |
+|---|---|
+| Smoke | 初始化、tools/list、基本 tools/call |
+| Concurrent | 多 Agent、并行 Tool Call |
+| Timeout | 下游慢响应、调用方超时 |
+| Cancellation | 取消后后台任务是否停止 |
+| Retry / Replay | 同一 Operation ID 是否重复产生副作用 |
+| Lost Update | 两个 Agent 并发修改同一记录 |
+| Restart / Recovery | Server 重启后任务和结果是否可恢复 |
+| Load Balancer | Session / 请求跨 Replica 的行为 |
+| Rolling Deploy | 不同版本 Replica 共存时是否失败可控 |
+| Soak | 内存、Session、FD、延迟的长期趋势 |
+
+### 2. 使用 mcpload 测试 MCP 流量
+
+BlogPress 已收录的 mcpload 文章展示了一个值得借鉴的方法：模拟 Agent 建立会话、列出工具、并行调用 Tool、等待结果并继续下一轮操作。
+
+当前 mcpload 仓库 README 已演进到 v0.6 Early Release，支持 Remote MCP 与本地 stdio 测试、容量测试、Soak、重启恢复、取消任务和按 Tool 统计延迟。它的 Agent 是脚本化模拟流量，不是真实 LLM，因此适合验证协议、并发和服务端资源，不适合单独评估模型的工具选择质量。
+
+https://github.com/atul121001/mcpload
+
+先从 Staging 的只读 Tool 开始：
+
+```bash
+mcpload run \\
+  --url https://staging.example.com/mcp \\
+  --env MCP_TOKEN=YOUR_STAGING_TOKEN \\
+  --vus 5 \\
+  --duration 2m \\
+  --env 'TOOL_MIX={"search":5,"get_document":3}' \\
+  --env 'TOOL_ARGS={"search":{"query":"test"},"get_document":{"id":"42"}}' \\
+  --html report.html
+```
+
+mcpload 默认可能调用 Server 列出的所有 Tools。对有副作用的 Server，必须使用 TOOL_MIX 明确限制在安全的测试工具，并使用测试数据。不要将默认配置直接指向生产写操作。
+
+再进行 Soak Test：
+
+```bash
+mcpload run \\
+  --url https://staging.example.com/mcp \\
+  --scenario soak \\
+  --env MCP_TOKEN=YOUR_STAGING_TOKEN \\
+  --soak-min 30 \\
+  --sampler prometheus \\
+  --prom-url https://staging.example.com/metrics \\
+  --out soak.json \\
+  --html soak.html
+```
+
+mcpload 当前文档建议至少 10 分钟稳定负载；30–60 分钟更适合发现慢速泄漏。没有 Sampler 时，虽然仍能测延迟和错误趋势，但不能据此判断内存泄漏。
+
+https://github.com/atul121001/mcpload/blob/main/docs/guide/testing-your-server.md
+
+### 3. 测试工具自身也必须有边界
+
+- 只测试自己拥有或明确获准测试的 Server；
+- 先使用 Staging；
+- 限制 VUs、Rate 和总时间；
+- 禁止在压测中触发真实支付、发邮件或生产数据写入；
+- 对 Load Generator 本身进行 CPU 和网络监控；
+- 保留测试数据、报告、Server 版本和配置快照。
+
+### 4. 把 Soak Test 纳入 CI/CD
+
+| 阶段 | 测试 | 建议时长 |
+|---|---|---:|
+| 每次 PR | Smoke + 轻量并发 + Contract Test | 1–2 min |
+| 每日构建 | 并发、取消、重启恢复 | 5–10 min |
+| 发布前 | Capacity + Soak + Lost Update + Replay | 30–60 min |
+| 重大版本升级 | 多 Replica、滚动升级、长稳与故障注入 | 按发布窗口 |
+
+不要让每次 PR 都跑一小时压测；将快速反馈与发布前深度验证分开。
+
+## 七、把可靠性变成可观测指标
+
+建议从以下几个维度建立 Metrics：
+
+| 指标 | 作用 |
+|---|---|
+| Tool Call Rate | 调用吞吐量 |
+| Tool Call Error Rate | Tool 失败率 |
+| Tool Call p50 / p95 / p99 | 延迟分布 |
+| Timeout Count | 超时次数 |
+| Cancellation Count | 取消请求数 |
+| Cancellation Cleanup Duration | 取消后资源清理耗时 |
+| Active Requests / Sessions | 活跃请求和会话 |
+| Idempotency Replay Count | 幂等重放次数 |
+| Outcome Unknown Count | 未知结果积压 |
+| Write Conflict Count | 并发冲突次数 |
+| Duplicate Side Effect Count | 重复副作用检测 |
+| Memory / FD / Child Process Count | 资源泄漏信号 |
+| Retry Attempts / Retry Exhausted | 重试行为与预算耗尽 |
+
+建议在 Trace 中关联 trace_id、conversation_id、task_id、operation_id、attempt_id、tool_name 和 downstream_request_id。
+
+这些字段可以放在 Span Attributes 或日志中，但不要把 user_id、tenant_id、operation_id 等高基数标识直接作为 Prometheus Label。
+
+保留两条不同的链路：
+
+1. Tool Call Trace：一次 MCP 请求的生命周期；
+2. Business Operation Trace：一次业务操作跨重试、队列、Worker 和下游系统的完整生命周期。
+
+当 Client 已经超时，但业务操作仍在后台执行时，这两条链路仍然可以被关联起来。
+
+## 八、推荐的生产落地路线
+
+### Phase 1：建立基础契约
+
+- 为所有 Tool 设置明确的 Deadline；
+- 实现 Cancellation Propagation；
+- 对长任务建立可查询的 Operation ID；
+- 对写操作声明副作用和幂等策略；
+- 建立统一错误分类。
+
+### Phase 2：保护业务状态
+
+- 对 Create / Update / Delete 引入 Idempotency Key；
+- 将 Operation Ledger 持久化；
+- 对并发更新使用 Version Check；
+- 对外部副作用使用 Outbox / Reconciliation；
+- 不将 Unknown Outcome 误报为失败。
+
+### Phase 3：验证资源管理
+
+- 验证数据库、HTTP、子进程和 Worker 的取消清理；
+- 验证 Session 与连接池生命周期；
+- 验证服务重启与滚动发布；
+- 验证多 Replica 的负载均衡行为。
+
+### Phase 4：建立自动化可靠性测试
+
+- 每次 PR 跑 Contract 和轻量并发测试；
+- 每日构建跑 Cancellation 与 Restart；
+- 发布前执行 Capacity、Soak 和 Lost Update；
+- 将报告和版本快照作为发布证据。
+
+### Phase 5：建立 SLO 与告警
+
+先为每个 Tool 类别定义不同的延迟和错误预算。读操作、写操作、长任务和外部 API 工具不应共用一组简单的 p95 阈值。
+
+至少关注 Tool Success Rate、p95 / p99 Latency、Outcome Unknown 数量及持续时间、Idempotency Replay、Cancellation Cleanup、Resource Leak 趋势和 Capacity Headroom。
+
+## 九、常见误区
+
+**误区 1：Client 超时后，Server 就一定停止执行。**
+
+错误。取消信号存在传输、调度和业务执行竞态。必须验证服务端实际停止工作。
+
+**误区 2：收到 Cancellation 就可以回滚业务操作。**
+
+错误。已提交的数据库事务和外部副作用不由 MCP Cancellation 自动回滚。
+
+**误区 3：HTTP 500 就可以安全重试。**
+
+错误。下游可能已经 Commit，只是响应生成或传输失败。
+
+**误区 4：JSON-RPC Request ID 可以当幂等键。**
+
+错误。Request ID 解决协议请求关联；业务操作需要独立且稳定的 Operation ID / Idempotency Key。
+
+**误区 5：数据库加一个唯一键就实现了 Exactly Once。**
+
+错误。外部 API、消息队列和本地数据库之间仍有崩溃窗口，需要下游幂等、Outbox 或对账。
+
+**误区 6：Version Check 就足够防止所有 Lost Update。**
+
+不一定。全量覆盖在重新读取 Version 后仍可能覆盖其他字段。需要 Field Patch、条件写入和冲突后重新计算。
+
+**误区 7：一次 Load Test 通过就能证明稳定。**
+
+错误。内存、FD、Session 和后台进程泄漏往往需要长时间负载与 Cool-down 才能暴露。
+
+## 结语：可靠的 Agent Tool，必须对结果负责
+
+MCP Server 的可靠性最终不是“有没有返回一个成功响应”，而是请求结束后资源是否真的释放，重试发生时业务副作用是否只发生一次，并发写入时数据是否保持正确，Server 重启后操作是否可以恢复，以及长时间运行时系统是否仍在 SLO 内。
+
+协议规范给出了请求、取消和结果交换的边界；真正的生产可靠性，来自 Tool Handler、数据库、下游 API、Worker 和测试体系共同形成的工程契约。
+
+**我的建议是：先把写操作的 Operation ID、Idempotency、Version Check 和 Outcome Unknown 做对，再谈更复杂的 Agent 自动恢复。**
+
+下一篇将进入安全纵深防御：当 MCP Server 可以访问数据库、Git、Kubernetes 和外部 API 时，身份、授权、Prompt Injection、Secrets 与 Audit 应该如何形成真正的安全边界？
+
+---
+
+## 发布前人工核验清单
+
+- [ ] 对照 MCP 2026-07-28 Cancellation 规范核对 Streamable HTTP 与 stdio 的取消行为
+- [ ] 在实际 MCP SDK 中验证取消信号是否传播到 Handler 和子进程
+- [ ] 验证 Client Timeout 与业务 Operation 状态分离
+- [ ] 验证相同 Idempotency Key + 相同参数不会重复产生副作用
+- [ ] 验证相同 Idempotency Key + 不同参数会被拒绝
+- [ ] 模拟下游已 Commit、响应丢失、Server 崩溃后重启的场景
+- [ ] 验证 OUTCOME_UNKNOWN 可以查询和对账
+- [ ] 使用两个并发 Agent 重现 Lost Update，并验证条件写入
+- [ ] 在 Staging 用 mcpload 验证 Session、Cancellation、Capacity 和 Soak
+- [ ] 核对 mcpload 当前版本、CLI 参数和测试场景；当前仓库标注 v0.6 Early Release
+- [ ] 将 MWS 0.9 明确标注为独立公开征求意见草案，不写成 MCP 官方标准
+- [ ] 所有压测只使用授权环境和安全测试数据
+
+## 参考资料与素材来源
+
+### MCP 官方规范与 SDK
+
+1. MCP Specification 2026-07-28 — Cancellation  
+   https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/basic/patterns/cancellation.mdx  
+   用途：请求取消、Timeout、Streamable HTTP / stdio 传输差异、竞态与资源释放要求。
+
+2. MCP Specification 2026-07-28 — Tools  
+   https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/server/tools.mdx  
+   用途：tools/call、Tool Result、协议请求 ID 与业务操作语义的边界。
+
+3. MCP Go SDK — Lifecycle / Cancellation / Concurrency  
+   https://go.sdk.modelcontextprotocol.io/protocol/  
+   用途：Go SDK 中 Context Cancellation、取消通知与并发调用行为。SDK 具体实现不等同于所有语言 SDK 的保证。
+
+### 分布式系统官方资料
+
+4. AWS Builders' Library — Making retries safe with idempotent APIs  
+   https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/  
+   用途：稳定 Client Request ID、幂等操作、原子持久化与参数不一致处理。
+
+5. AWS Prescriptive Guidance — Retry with backoff pattern  
+   https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/retry-backoff.html  
+   用途：指数退避、幂等要求和 Retry 风暴风险。
+
+6. Microsoft Azure Architecture Center — Transient Fault Handling  
+   https://learn.microsoft.com/en-us/azure/architecture/best-practices/transient-faults  
+   用途：避免多层重复 Retry、无穷重试和级联故障。
+
+### BlogPress 已收录素材
+
+7. Your AI Agent Retried the Tool Call. The First One Had Already Succeeded.  
+   https://dev.to/rudratosh/your-ai-agent-retried-the-tool-call-the-first-one-had-already-succeeded-3pke  
+   用途：超时后的未知结果、稳定 Operation ID、重复副作用。作者案例，不是协议规范。  
+   Asana 素材任务：https://app.asana.com/1/1202781947511885/project/1218805663402008/task/1220587679307486
+
+8. Both writes said “success”. One was lost. Test your MCP server for it  
+   https://dev.to/isokron/both-writes-said-success-one-was-lost-test-your-mcp-server-for-it-12ih  
+   用途：Lost Update、Version Check、条件写入与写安全测试。文中 MWS 是作者独立提出的草案，且作者有相关商业利益。  
+   Asana 素材任务：https://app.asana.com/1/1202781947511885/project/1218805663402008/task/1220587711010074
+
+9. How to soak-test your MCP server before AI agents do it for you  
+   https://dev.to/atulmishra/how-to-soak-test-your-mcp-server-before-ai-agents-do-it-for-you-2jc3  
+   用途：Agent 流量模拟、Soak、Session、并发、内存趋势。文章中的早期测试数字不能直接当作生产基准。  
+   Asana 素材任务：https://app.asana.com/1/1202781947511885/project/1218805663402008/task/1219116400569737
+
+### 测试工具与独立草案
+
+10. mcpload — AI-agent load & soak testing for MCP  
+    https://github.com/atul121001/mcpload  
+    https://github.com/atul121001/mcpload/blob/main/docs/guide/testing-your-server.md  
+    用途：容量、Soak、取消、重启、Session、FD 和延迟回归。当前仓库为 v0.6 Early Release，模拟 Agent 为脚本化流程，不是真实 LLM。
+
+11. MCP Write-Safety Requirements (MWS)  
+    https://github.com/isokron-ai/mcp-write-safety  
+    用途：写入正确性、幂等、并发、未知结果和测试矩阵。MWS 0.9 于 2026-11-16 发布，公开征求意见至 2026-12-16；它是独立草案，不属于 MCP 官方规范，测试工具只覆盖部分要求。
+
+### 对应 Asana 规划
+
+- 系列规划：Production-Grade AI Agent Engineering｜生产级 AI Agent 工程实践（专题规划）  
+  https://app.asana.com/1/1202781947511885/project/1218805663402008/task/1220880605502851
+
+- 原始篇目任务：03｜MCP Server 可靠性工程：超时、重试、幂等、并发与 Soak Test  
+  https://app.asana.com/1/1202781947511885/task/1220880728362409
+
+- 前篇已发布：02｜当 MCP Server 拥有 100 个 Tools：发现、筛选与 Context 成本治理  
+  https://app.asana.com/1/1202781947511885/project/1218805663402008/task/1220916656090940
+
+**研究边界（2026-11-27）**：MCP 协议事实以 2026-07-28 官方规范为准；Go SDK 文档只代表 Go SDK 的实现说明；AWS / Azure 内容属于通用分布式系统工程实践；MWS 0.9 是独立草案；mcpload 是早期测试工具。文中的 SQL、错误模型、指标和阶段划分是建议的应用层设计，需按实际数据库、SDK、Host 和业务副作用验证。
