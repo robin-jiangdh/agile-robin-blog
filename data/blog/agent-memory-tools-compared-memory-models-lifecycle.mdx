@@ -1,0 +1,172 @@
+---
+title: "Agent Memory 工具横评：不要只比较向量库，先看记忆模型与生命周期"
+date: '2026-11-29'
+tags: ["Agent Memory", "AI Agent"]
+categories: ["AI Agent"]
+draft: false
+summary: "Agent Memory 不是一个统一品类。Mem0 更像可嵌入应用的事实记忆层；Graphiti 面向持续变化、需要时间关系的知识图谱；Claude-mem 面向 Coding Agent 的会话观察与渐进式检索；SimpleMem 强调高密度压缩和意图驱动检索；Letta 则更接近带有可管理记忆的 Agent Runtime。它们解决的问题不同，不能只按“准确率”或 GitHub Stars 排名。"
+authors:
+  - default
+---
+
+> 结论先行：Agent Memory 不是一个统一品类。Mem0 更像可嵌入应用的事实记忆层；Graphiti 面向持续变化、需要时间关系的知识图谱；Claude-mem 面向 Coding Agent 的会话观察与渐进式检索；SimpleMem 强调高密度压缩和意图驱动检索；Letta 则更接近带有可管理记忆的 Agent Runtime。它们解决的问题不同，不能只按“准确率”或 GitHub Stars 排名。
+
+本文基于截至 2026-11-28 可访问的项目文档和公开资料整理。产品功能、开源范围和版本变化很快，部署前应重新核对对应版本。
+
+## 一、先定义要解决的记忆问题
+
+Agent 的“记住”至少包含五种不同需求：
+
+1. **事实记忆**：用户偏好、项目决策、环境配置等可复用事实。
+2. **事件记忆**：过去某次会话做了什么、为什么这么做、结果如何。
+3. **时间关系记忆**：事实何时生效、何时失效，旧事实如何被新事实替代。
+4. **程序性记忆**：可复用的操作步骤、工作习惯和策略。
+5. **执行状态**：长任务进行到哪一步、外部副作用是否已发生。
+
+前四类可能由 Memory 系统承担；第五类不应只靠 Memory。任务状态应由 Workflow / Domain State 持久化，外部副作用还需要幂等键、状态查询或对账。把“记住上次做了什么”当成“可以安全地从上次继续执行”，是常见的架构错误。
+
+## 二、五类代表工具的设计取舍
+
+### 1. Mem0：应用可调用的事实记忆层
+
+官方文档描述的基本流程是：应用把对话或事件交给 `add`，Mem0 提取并存储记忆；后续在模型调用前通过 `search` 检索，再由应用决定哪些内容进入 Prompt。默认存储的是提取后的事实，而不是逐字保存完整 Transcript。
+
+它适合：
+- 多轮对话和跨 Session 的用户事实；
+- 希望由业务应用明确控制写入、检索和 Scope；
+- 希望通过 SDK/API 把 Memory 嵌入现有 Agent。
+
+工程注意：
+- `user_id`、`agent_id`、`run_id` 等 Scope 必须设计清楚，不能把不同租户或项目的记忆混在一起。
+- 官方文档区分 Open Source 与托管 Platform 能力；Graph Memory 等能力不能未经核验就假设在 OSS 版中可用。
+- 不要把 LLM 自动抽取的事实视为权威业务数据。重要决策应保留来源和确认状态。
+
+### 2. Graphiti：适合事实持续变化的 Temporal Knowledge Graph
+
+Graphiti 将对话、业务数据和文档转化为可增量更新的知识图谱。它强调时间信息、实体关系和历史查询；检索可以组合语义、关键词与图遍历。项目提供自托管框架，也存在由 Zep 提供的托管平台路径。
+
+它适合：
+- 组织、项目、系统依赖关系持续变化；
+- 需要回答“某个事实在某个时间点是否成立”；
+- 需要追踪关系变化，而不是只取最相似的文本片段。
+
+工程注意：
+- Graph Database、Embedding、LLM 抽取和索引都增加运维复杂度。
+- Temporal Graph 的结果仍依赖事实抽取质量；错误的边和时间戳会制造更有迷惑性的错误答案。
+- 不要把厂商公布的 Benchmark 数字直接当作你的数据集表现。
+
+### 3. Claude-mem：面向 Coding Agent 的会话观察与渐进式披露
+
+Claude-mem 通过 Coding Agent 生命周期 Hooks 捕获工具活动，后台处理 Observation 和 Summary，再通过 MCP / Search 工具在后续 Session 中检索。当前文档描述了 Worker Service、SQLite + FTS5，以及可选的 Chroma 向量检索等组件。
+
+它适合：
+- 希望 Coding Agent 跨 Session 记住项目操作历史；
+- 需要按项目、时间、类型和文件定位过去的工作；
+- 想把大量原始工具输出转化为可渐进检索的 Observation。
+
+工程注意：
+- Hooks 会接触 Prompt、工具输入输出和项目路径，必须评估敏感信息脱敏、数据保留、访问权限和本地数据库保护。
+- “支持多个 Coding Agent”不代表每种客户端都具备相同的 Session 捕获能力；要区分可搜索与可记录。
+- 文档中的 Token 节省和延迟数据属于项目自身实现与测试环境，不应外推为通用收益。
+
+### 4. SimpleMem：压缩优先的高密度记忆
+
+SimpleMem 的公开设计强调 Semantic Structured Compression、Online Semantic Synthesis 和 Intent-Aware Retrieval Planning：在写入阶段减少冗余、合并相关信息，在检索阶段根据问题意图组装上下文。项目 README 还列出多模态扩展和自演进检索方向。
+
+它适合：
+- 长对话或高频交互导致 Memory 规模快速增长；
+- Token Budget 严格，需要提高单位 Token 的信息密度；
+- 愿意围绕自己的数据集做检索与回答质量评估。
+
+工程注意：
+- 压缩并非无损。数字、否定词、时间、条件、实体关系和决策依据尤其容易在摘要中丢失。
+- 项目 README 中的 Benchmark 提升是项目方报告值；比较前必须核对数据集版本、Baseline、模型、Prompt、Judge 和 Token 统计口径。
+- 不应只优化压缩率，必须同时测量任务成功率和错误记忆率。
+
+### 5. Letta：Memory 与 Agent Runtime 更紧密结合
+
+Letta 的设计传统强调 Agent 对自身 Memory 的管理，而不是只把 Memory 当作外置检索 API。需要特别注意：历史 Letta Server 与当前 Letta Code 的产品状态和代码路径可能不同，不能把旧版 MemGPT / Server 文档直接套用到当前产品。
+
+它适合：
+- 希望研究 Agent 如何主动维护工作记忆；
+- 需要将 Memory 管理与 Agent Runtime 生命周期一起设计；
+- 能接受更强的 Runtime 绑定和相应迁移成本。
+
+工程注意：
+- 先确认使用的是哪条产品线、哪个版本、对应的部署模式和 License。
+- 不要把“模型可以编辑 Memory”误解为“模型可以修改权威业务状态”。
+
+## 三、横向比较：按工作负载选，而不是按排行榜选
+
+| 维度 | Mem0 | Graphiti | Claude-mem | SimpleMem | Letta |
+|---|---|---|---|---|---|
+| 核心抽象 | 提取事实 | Temporal Graph | Session Observations | 压缩记忆单元 | Agent-managed Memory |
+| 主要入口 | SDK / API | Python API / MCP | Hooks / MCP / Search | SDK / MCP | Agent Runtime |
+| 典型场景 | 用户与应用事实 | 动态关系与历史查询 | Coding Agent 跨会话 | Token 高效检索 | 自主管理记忆的 Agent |
+| 主要复杂度 | Scope 与存储后端 | 图数据库与抽取管线 | Hooks、Worker、隐私 | 压缩质量与评估 | Runtime 绑定与迁移 |
+| 重点风险 | 错误抽取、租户串扰 | 错误关系、时间失真 | 敏感日志、客户端能力差异 | 信息丢失、Benchmark 外推 | 产品线和状态边界混淆 |
+
+这张表是架构层面的定性比较，不是同一环境下的性能排名。
+
+## 四、一个更可靠的选型流程
+
+### Step 1：先分类数据
+
+把候选记忆分为 Preference、Decision、Observation、Temporal Fact、Procedure。不要将密码、Token、密钥、个人敏感信息和未经授权的业务数据写入通用 Memory。
+
+### Step 2：定义 Scope 与 Provenance
+
+每条记忆至少应能回答：
+- 属于哪个 Tenant / User / Project / Agent？
+- 来源是什么：用户确认、工具输出、模型推断还是外部文档？
+- 何时创建、何时验证、何时失效？
+- 是否被新事实替代？
+- 谁可以读取、修改和删除？
+
+不同产品未必原生提供全部字段；缺失部分应在应用层补齐。
+
+### Step 3：建立自己的 Evaluation Dataset
+
+不要用不同项目各自公布的 LoCoMo 或 LongMemEval 分数直接排名。建立贴近实际任务的测试集，至少包含：
+- 多 Session 信息回忆；
+- 新事实覆盖旧事实；
+- 时间范围查询；
+- 冲突事实与来源优先级；
+- 跨项目 / 跨租户隔离；
+- 错误记忆和恶意输入；
+- 检索结果对最终任务成功率的影响。
+
+记录 Recall / Precision、Answer Correctness、Staleness Error、Token Cost、Latency、Write Cost 和人工纠错成本。
+
+### Step 4：从 Shadow Mode 开始
+
+先只记录、不影响 Agent 决策；对照人工判断评估 Memory 写入和检索质量。通过后再逐步允许读取进入 Context。最后才考虑自动更新或删除记忆，并保留审计和恢复机制。
+
+## 五、对工程团队的建议
+
+如果目标是 Coding Agent 跨 Session 记住项目工作历史，可以先评估 Claude-mem；如果目标是应用级用户事实，优先验证 Mem0；如果核心问题是事实随时间变化、需要历史关系查询，评估 Graphiti；如果 Token 成本和记忆密度是主要瓶颈，研究 SimpleMem；如果希望 Agent 自己管理 Memory 生命周期，再评估 Letta 的当前产品线。
+
+不要一开始就搭建“统一 Memory 平台”。先选择一个真实工作流，构造 30–100 条人工标注的记忆样本，跑出基线，再比较写入质量、检索质量、隔离能力、运行成本和维护负担。
+
+**最重要的边界：Memory 是上下文来源，不是事实权威；Memory 可以帮助 Agent 想起过去，但不能代替业务数据库、Workflow State、授权系统和审计记录。**
+
+## 六、资料与待核验项
+
+主要资料：
+- Mem0 How It Works：https://github.com/mem0ai/mem0/blob/main/docs/core-concepts/how-it-works.mdx
+- Graphiti：https://github.com/Memory-Agents/graphiti
+- Claude-mem Architecture：https://github.com/thedotmack/claude-mem/blob/main/docs/public/architecture/overview.mdx
+- Claude-mem Search Architecture：https://github.com/thedotmack/claude-mem/blob/main/docs/public/architecture/search-architecture.mdx
+- SimpleMem：https://github.com/aiming-lab/SimpleMem
+- Agent Memory Landscape（第三方比较，需独立复核）：https://www.mnemoverse.com/docs/research/state-of-agent-memory-2026
+
+发布前待核验：
+1. 各项目最新 Release、License、活跃度与安装方式。
+2. Mem0 OSS 与 Platform 功能边界，尤其 Graph Memory 的可用范围。
+3. Claude-mem 对不同客户端的捕获与检索能力是否一致。
+4. Letta Server 与 Letta Code 当前维护状态和迁移路径。
+5. SimpleMem Benchmark 的完整复现配置与对照组。
+6. 所有价格、托管能力、性能数字均应以发布当日官方页面为准。
+
+---
+**Agile Robin｜工程实践笔记**
