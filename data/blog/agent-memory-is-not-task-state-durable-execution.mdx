@@ -1,0 +1,487 @@
+---
+title: "Agent Memory 不等于任务状态：用 Durable Execution 让长任务从故障中继续"
+date: '2026-11-29'
+tags: ["Agent Memory", "Durable Execution", "AI Agent"]
+categories: ["AI Agent"]
+draft: false
+summary: "给 Agent 增加一个 Vector Database，不等于它就具备了故障恢复能力。Memory 解决的是 Agent 过去知道什么、哪些经验值得带到下一次任务；Durable Execution 解决的是当前这次任务执行到哪里、哪些步骤已经完成、进程重启后应该从哪里继续。"
+authors:
+  - default
+---
+
+## 结论先行
+
+给 Agent 增加一个 Vector Database，不等于它就具备了故障恢复能力。
+
+Memory 解决的是：**Agent 过去知道什么，哪些经验值得带到下一次任务。**
+
+Durable Execution 解决的是：**当前这次任务执行到哪里，哪些步骤已经完成，进程重启后应该从哪里继续。**
+
+业务系统解决的是：**订单、权限、库存、付款、运单等事实现在究竟是什么。**
+
+这三类问题经常被混在一起，最后形成一种很危险的设计：把历史对话、模型总结和 Tool Result 都塞进 Memory，然后期待 Agent 在崩溃后自己推理出任务进度和真实业务状态。
+
+这并不可靠。生产级 Agent 至少要明确三个边界：
+
+1. **Long-term Memory** 保存跨任务知识、偏好、经验和可复用流程，但不自动拥有业务事实的权威性。
+2. **Workflow State** 保存当前执行进度、等待条件、已完成步骤和待执行动作，由 Durable Workflow Runtime 或应用自己的持久化状态机负责。
+3. **Domain / Effect / Authorization State** 分别由业务数据库、外部副作用系统和授权系统拥有；执行前需要回到权威系统校验。
+
+一句话概括：
+
+**Memory 帮 Agent 继续思考，Durable Execution 帮任务继续运行，Source of Truth 决定现实中到底发生了什么。**
+
+## 一、一个比 Prompt 更难的问题：Agent 进程死了，任务怎么办？
+
+假设我们有一个物流场景中的 Agent。用户要求为一票货物创建运单并通知承运商。
+
+Agent 已经完成了这些步骤：
+
+- 查询订单和收件信息；
+- 检查当前运单状态；
+- 根据历史记录识别用户的特殊要求；
+- 生成创建运单的参数；
+- 等待人工确认；
+- 准备调用承运商 API。
+
+此时发生了三个可能的故障。
+
+**故障 A：上下文过期。**
+
+Agent 在 10:00 读取订单状态，10:03 另一个系统取消了订单。Agent 在 10:04 继续执行，仍然使用 10:00 的 Context。
+
+**故障 B：执行进度丢失。**
+
+Agent 已经询问用户、完成查询并等待确认，但 Worker 在进程内保存了当前循环位置。进程被 OOM Kill 后，新进程只拿到了历史对话，却不知道当前任务已经走到哪一步。
+
+**故障 C：外部副作用结果不确定。**
+
+承运商已经成功创建运单，但响应在返回途中丢失。Agent 看到 Timeout。如果它直接重试，可能创建第二张运单。
+
+这三个问题表面上都像是 Agent 的“记忆不够好”，实际需要不同的机制：
+
+| 问题 | 真正缺失的能力 | 应由谁负责 |
+|---|---|---|
+| 使用了过期订单状态 | Freshness / Version Validation | 订单系统及应用层 |
+| 不知道任务执行到哪一步 | Durable Execution State | Workflow Runtime |
+| 不确定承运商是否已创建运单 | Effect Reconciliation / Idempotency | 承运商 API 与业务应用 |
+| 忘记用户长期偏好 | Long-term Memory | Memory Store |
+
+如果把这些问题全部交给模型重新阅读对话并推理，系统就会把确定性工程问题变成概率性推理问题。
+
+这不是好的故障恢复策略。
+
+## 二、先把 Context、Memory 和 State 分开
+
+Temporal 在 2026 年发布的 Agent Memory & State 示例中，把这些概念拆得很清楚。它使用一个退款 Agent 演示：普通进程崩溃后，用户需要重新开始；将同一循环放进 Temporal Workflow 后，新 Worker 可以通过 Event History 恢复到下一步。官方同时强调，Temporal 记录执行进度，而 Stripe 才知道退款是否真的发生。
+
+这个例子值得借鉴的不是“所有 Agent 都应该使用 Temporal”，而是它把信息的**用途和权威所有者**区分开了。
+
+### 1. Context：模型当前这一轮能看到什么
+
+Context 是模型进行当前决策时可见的信息，通常包括：
+
+- 当前用户请求；
+- 本轮对话；
+- 最近的 Tool Result；
+- 检索到的 Memory；
+- 系统指令和可用 Tools。
+
+Context Window 是有限的工作缓冲区。它可以通过 Truncation、Compaction、Retrieval 等方式管理。
+
+Context 不等于完整历史，更不等于任务的持久化状态。
+
+### 2. Long-term Memory：跨任务保留什么
+
+Long-term Memory 保存值得跨 Session 或跨任务复用的信息，例如：
+
+- 用户偏好；
+- 历史事故和处理经验；
+- 项目架构约定；
+- 已验证的操作流程；
+- Agent 学到的经验和注意事项。
+
+它可以放在 Vector Store、Knowledge Graph、Memory Service 或文件系统中。
+
+关键不是存在哪里，而是每条 Memory 应该尽量带上：
+
+- 来源（source / provenance）；
+- 记录时间（recorded_at）；
+- 适用范围（scope）；
+- 有效时间或过期策略（validity / TTL）；
+- 版本或替代关系（version / supersedes）；
+- 写入者和可信级别（writer / trust）。
+
+Memory 的价值是提供连续性，不是自动成为业务系统的权威数据。
+
+### 3. Workflow State：当前这次任务走到哪里
+
+Workflow State 需要回答：
+
+- 当前 Workflow / Operation 是什么？
+- 哪些步骤已经完成？
+- 哪些 Activity 正在执行或等待重试？
+- 当前等待用户、审批人还是外部系统？
+- 下一步应该执行什么？
+- 哪些结果已经被持久化？
+- 哪个业务操作 ID 和幂等键必须保持不变？
+
+这是一份执行记录，不是供模型自由总结的聊天摘要。
+
+在 Temporal 示例中，Workflow 的 Event History 记录 Activity 的输入、结果和 Signal。Worker 重启后，Workflow Definition 通过 Replay 重建状态，已完成的 Activity 返回历史结果，而不是重新执行；但崩溃时仍在运行、尚未记录结果的 Activity 可能再次执行。
+
+因此，Durable Execution 不是“每一步只执行一次”，而是让系统知道哪些步骤已完成、哪些步骤需要恢复，并为重复尝试建立安全边界。
+
+### 4. Domain State、Effect State 和 Authorization State：事实由谁拥有
+
+还需要把三类权威状态分开：
+
+- **Domain State**：订单、运单、库存、客户资料等业务事实，由业务数据库或对应服务拥有。
+- **Effect State**：外部动作是否真的发生，例如支付是否扣款、承运商是否创建运单，由执行该动作的外部系统拥有。
+- **Authorization State**：当前主体是否仍有权限执行某项操作，由身份与授权系统拥有。
+
+一个 Agent 可以把这些信息放进 Context，也可以将摘要写入 Memory，但不能因为自己保存了一份副本，就取代真正的 Owner。
+
+同一条数据可以同时扮演不同角色：订单记录是业务系统中的 Domain State；被 Agent 读取后，它成为当前 Context 的一部分；如果 Agent 将其摘要保存下来，它又成为一条 Memory。角色取决于使用目的和权威所有者，而不是数据库表名。
+
+## 三、推荐架构：把 Agent Loop 放进可恢复的执行边界
+
+一个可落地的架构可以拆成五层：
+
+```text
+User Request / Event
+        |
+        v
+Application API
+  - stable operation_id
+  - workflow_id
+        |
+        v
+Durable Workflow Runtime
+  - current step
+  - completed activity results
+  - timers / signals / approvals
+  - retry policy
+        |
+        v
+Agent Decision Activity
+  - build current context
+  - retrieve long-term memory
+  - call model
+  - return next action
+        |
+        +------------------------------+
+        |                              |
+        v                              v
+Read-only Activities             Side-effect Activities
+  - order lookup                   - create shipment
+  - permission lookup              - issue refund
+  - retrieve runbook                - send notification
+        |                              |
+        v                              v
+Domain / Auth Systems           External Effect Owner
+        |                              |
+        +---------------+--------------+
+                        |
+                        v
+               Evidence / Result Store
+                        |
+                        v
+               Memory Write / Update
+               (after validation)
+```
+
+这里有几个关键设计。
+
+### 1. 用稳定的 Operation Identity 找回同一项工作
+
+不要只依赖 Worker 的进程 ID 或某次临时 Session ID。
+
+应用需要为一次逻辑业务操作生成稳定的 operation_id，并能够找到对应的 Workflow 或执行记录。
+
+例如：
+
+```text
+operation_id = shipment:SH-20261128-001:create-label:v1
+workflow_id  = shipment-create-label-SH-20261128-001
+```
+
+上面只是示意命名。真实系统应根据业务唯一性、重试范围、重新发起规则和保留周期设计 ID。
+
+需要区分：
+
+- **Workflow ID**：标识逻辑工作；
+- **Run ID / Attempt ID**：标识某一次执行运行；
+- **Business Operation ID**：标识需要保持业务幂等性的逻辑动作。
+
+它们可能有不同的生命周期，不能简单混用。
+
+### 2. 把不确定性工作放在 Activity / Task 边界
+
+在 Durable Workflow 模型中，Workflow Definition 应保持可重放、确定性。
+
+网络请求、模型推理、数据库访问、文件访问和外部 API 调用应放在可被执行引擎管理的 Activity 或等价任务边界中。
+
+这样系统才能记录输入、输出、超时和重试。
+
+一个重要细节：模型调用也可能在 Worker 崩溃时被再次执行。如果一次模型调用已经完成并记录结果，Replay 可以重用结果；如果调用仍在进行且结果尚未记录，恢复时可能再次调用，带来额外 Token 成本。
+
+所以要把 Model Retry、Activity Retry 和 HTTP Client Retry 统一治理，避免多层隐藏重试。
+
+### 3. 执行副作用前，重新验证关键业务事实
+
+不要在任务开始时查一次订单，就假设后续几十分钟都有效。
+
+在创建运单、退款、修改权限等动作前，重新验证：
+
+- 订单或资源当前状态；
+- 当前主体是否仍有授权；
+- 当前业务版本是否与审批时一致；
+- 原操作是否已经完成；
+- 当前动作是否仍然满足业务规则。
+
+对于重要资源，可以使用乐观锁、版本号或 ETag 等机制。具体使用哪种方式取决于业务 API 是否提供相应能力。
+
+Memory 适合保存“之前发生过什么”，不适合替代“现在是否允许执行”。
+
+### 4. 对外部副作用使用稳定的 Idempotency Key
+
+以创建运单为例：
+
+```text
+idempotency_key =
+  shipment:{shipment_id}:create-label:{business_operation_id}
+```
+
+如果承运商 API 支持 Idempotency Key，应在同一逻辑操作的重试中保持一致。
+
+如果外部系统不支持幂等键，则需要根据外部请求 ID、业务引用号或查询接口进行 Reconciliation。不能简单地因为本地没有收到成功响应，就认定外部操作没有发生。
+
+特别注意：Temporal 示例使用 Run ID 生成同一 Run 内重试稳定的 Idempotency Key；但 Continue-As-New 会产生新的 Run ID，Key 也会变化。对于需要跨 Run 保持业务唯一性的动作，生产系统应考虑使用稳定的业务 Operation ID，而不是机械照搬示例中的 Key 生成方式。
+
+## 四、一个关键故障窗口：外部操作成功，本地却不知道
+
+分布式系统最容易被低估的窗口是：
+
+1. Agent 调用外部 API；
+2. 外部系统完成操作；
+3. 外部系统返回成功；
+4. Worker 在本地记录结果之前崩溃。
+
+恢复后，Workflow 看到的是一个没有完成记录的步骤。
+
+它必须重试或查询，但不能盲目重新创建。
+
+建议把副作用处理设计成一个小型状态机：
+
+| 状态 | 含义 | 恢复动作 |
+|---|---|---|
+| PENDING | 尚未发起外部操作 | 可以发起 |
+| SUBMITTING | 请求已发出，结果未知 | 查询外部系统或用同一 Idempotency Key 重试 |
+| SUCCEEDED | 外部系统确认成功 | 返回已记录结果 |
+| REJECTED | 外部系统明确拒绝 | 根据错误类型处理 |
+| UNKNOWN | 暂时无法确认结果 | 保持待对账，不要盲目创建第二次 |
+
+这里的状态名是应用层建议，不是 MCP 或 Temporal 的内置枚举。
+
+最重要的原则是：
+
+**本地 Workflow History 记录了系统尝试做什么；外部 Effect Owner 才能确认副作用是否真的发生。**
+
+因此，不要把“Activity 返回成功”“HTTP 200”或“Agent 记得自己执行过”直接当成业务最终状态。还要根据下游 API 的语义判断是否已经 Commit、是否只是 Accepted、是否仍处于 Pending。
+
+## 五、Temporal 示例能证明什么，不能证明什么
+
+Temporal 官方的 Agent Memory & State 示例非常适合学习 Durable Execution：
+
+- 普通 Python Agent Loop 在进程退出后丢失当前循环位置；
+- Temporal Workflow 将执行记录放在 Worker 进程之外；
+- 新 Worker 可以通过 Event History 重建已完成步骤和当前进度；
+- 外部退款动作仍由 Stripe 确认；
+- 同一 Run 内的重试使用相同 Idempotency Key。
+
+但它不是完整生产退款系统。官方也明确说明，示例省略了认证、生产数据库、Web Application、多 Agent Orchestration 和生产级安全加固。
+
+它还揭示了几个实际限制。
+
+### 1. Event History 会增长
+
+如果每一轮都把完整 working_memory 作为输入记录，随着 Agent 对话变长，History 会不断增长。
+
+处理大对象时可以使用 Claim Check Pattern：把大结果放在外部存储，History 只记录引用 ID。
+
+长任务可以考虑 Continue-As-New，但必须重新审视跨 Run 的业务幂等身份。
+
+### 2. Event History 不是无限存储
+
+它有 Payload 和 History Size 限制。长期保存的业务资料、原始文档和大块 Tool Output 不应全部放进 Workflow History。
+
+此外，History 可能包含客户信息和模型输入，需要考虑 Retention、访问控制和加密。
+
+### 3. Replay 不等于 exactly-once
+
+已完成步骤可以重放历史结果，但 Worker 崩溃时正在执行的 Activity 可能再次运行。
+
+因此，对外部副作用仍需要 Idempotency、Reconciliation 和明确的错误处理。
+
+### 4. Durable Workflow 不负责让模型变聪明
+
+它负责可靠地推进任务，不负责保证模型选择正确的 Tool、理解正确的业务规则或给出正确结论。
+
+模型质量仍然需要 Evaluation、Guardrails、权限限制和人工审批。
+
+## 六、如果使用 Dagu 或其他 DAG Scheduler，需要验证哪些能力？
+
+并不是所有 Agent 都需要引入 Temporal。
+
+如果团队已经有 Dagu、Airflow 或其他调度系统，可以先评估现有系统能否承担 Agent 的执行状态管理。
+
+但不能仅凭“DAG 有运行记录”就认为具备 Durable Execution。
+
+至少要验证：
+
+| 能力 | 需要回答的问题 |
+|---|---|
+| Durable Step State | Worker 重启后能否恢复到准确的下一步？ |
+| Result Persistence | 已完成步骤的输入和输出是否可复用？ |
+| Wait / Signal | 能否等待用户回复、外部事件和审批，并在之后恢复？ |
+| Retry Semantics | 哪些错误重试，是否存在隐藏的多层 Retry？ |
+| Idempotency | 同一业务动作被重复调度时如何避免重复副作用？ |
+| Versioning | Workflow / DAG 定义变化后，旧执行如何继续？ |
+| Cancellation | 取消任务后，正在运行的子进程和外部操作如何处理？ |
+| History Retention | 执行记录保留多久，容量和隐私如何治理？ |
+
+Dagu 的 DAG 执行、调度和任务管理能力可以作为评估起点，但上述能力需要根据实际部署版本和代码路径逐项验证。不要把 Scheduler、Workflow Engine 和 Agent Memory 当成同一种系统。
+
+一个实用的选择标准是：
+
+- 短对话、无外部副作用：Session Store 通常足够；
+- 多轮任务、需要跨 Session 经验：增加 Long-term Memory；
+- 长时间运行、需要等待审批或跨进程恢复：需要 Durable Execution；
+- 涉及付款、运单、库存、权限等业务动作：还必须有 Domain / Effect / Authorization Owner 和幂等对账机制。
+
+## 七、生产落地：先做故障注入，再谈自动恢复
+
+建议不要一开始就引入复杂 Agent Framework，而是用最小工作流验证恢复边界。
+
+### 1. 先定义操作身份和状态所有者
+
+为每类状态写清楚 Owner：
+
+- 当前 Context：Agent Runtime；
+- Long-term Memory：Memory Store；
+- 执行进度：Workflow Runtime；
+- 订单与运单：业务系统；
+- 外部创建结果：承运商系统；
+- 权限：IAM / Authorization Service。
+
+发生冲突时，明确谁的记录优先。
+
+### 2. 为每个副作用定义幂等与对账策略
+
+不要只写“失败重试”。
+
+需要回答：
+
+- 请求是否可能已经到达下游？
+- 下游是否支持 Idempotency Key？
+- Key 的有效期多长？
+- 同一个逻辑操作跨 Run 或跨重新发起时，Key 是否保持？
+- 如果下游不支持幂等，是否可以按业务引用号查询？
+- 如果结果一直 UNKNOWN，谁负责人工对账？
+
+### 3. 建立最小故障注入测试集
+
+| 注入点 | 预期结果 |
+|---|---|
+| Agent 决策前 Kill Worker | 任务可从已持久化输入恢复 |
+| 查询完成后 Kill Worker | 不重复执行已完成查询，或重复执行也无副作用 |
+| 等待审批时重启 | 不丢失审批等待状态 |
+| 外部请求发出前崩溃 | 恢复后可以安全发起 |
+| 外部请求成功后、本地记录前崩溃 | 通过幂等键或查询接口确认结果 |
+| 权限被撤销后继续执行 | 执行前校验失败，动作被阻止 |
+| 订单版本变化后继续执行 | 旧 Context 被识别为过期并重新读取 |
+| 长任务运行很多轮 | History、Payload 和成本保持在可控范围 |
+
+### 4. 监控真正重要的指标
+
+建议至少关注：
+
+- Workflow Recovery Success Rate；
+- Activity Retry Count / Retry Exhaustion；
+- UNKNOWN Effect Age；
+- Reconciliation Latency；
+- Duplicate Effect Prevented；
+- Stale Context Rejected；
+- Approval Wait Duration；
+- Event History Size；
+- 每个成功业务操作的 Model Call / Token Cost。
+
+不要只监控 Agent 最终回答是否成功。一个回答成功，但实际运单重复创建，仍然是业务失败。
+
+## 八、适用边界与常见误区
+
+**适合 Durable Execution 的场景：**
+
+- Agent 任务持续数分钟到数小时；
+- 任务需要等待用户、审批人或外部事件；
+- 执行中会调用有真实副作用的系统；
+- Worker、容器或节点可能在任意步骤退出；
+- 任务恢复成本高，重复询问用户不可接受。
+
+**不一定需要 Durable Execution 的场景：**
+
+- 一问一答的普通 Chatbot；
+- 失败后用户可以无成本重新提交的短任务；
+- 所有步骤都可安全重复，且没有跨系统副作用；
+- 已有 Runtime 已经提供等价的持久执行和恢复能力。
+
+常见误区：
+
+1. **把 Chat History 当 Workflow State。** 历史对话能说明用户说过什么，不一定能说明任务下一步是什么。
+2. **把 Vector DB 当 Source of Truth。** 检索到的信息可能过期，也可能只是模型推断。
+3. **把 Workflow History 当业务数据库。** 它记录执行，不取代订单、权限和外部副作用系统。
+4. **把 Retry 当可靠性。** 没有幂等和对账的 Retry 可能放大事故。
+5. **把 Scheduler 当 Durable Workflow Engine。** 是否能恢复、等待、重放和治理旧版本，需要逐项验证。
+6. **把 Durable Execution 当 Exactly-once。** 它提供持久化执行与恢复机制，不会自动消除所有重复副作用。
+
+## 结语
+
+Agent Memory 的目标不是记住所有事情，而是让下一次决策能获得有价值的经验。
+
+Durable Execution 的目标也不是保存更多聊天记录，而是让当前任务在进程崩溃、部署和 Worker 重启之后仍然能够继续。
+
+而真正的业务事实，必须回到拥有它的系统验证。
+
+把这三层分开，Agent 才能从“能连续对话”走向“能可靠地完成长期任务”。
+
+**Memory 帮 Agent 记住经验；Workflow State 帮系统记住进度；Source of Truth 帮整个系统确认现实。**
+
+---
+
+## 参考资料
+
+1. Temporal Documentation — Agent memory and state  
+   https://docs.temporal.io/ai/featured/memory-state-stripe
+
+2. temporal-community — Agent Memory and State 示例代码（Python + Temporal + Stripe Test Mode / Offline Ledger）  
+   https://github.com/temporal-community/temporal-ai-agent-memory-state-stripe
+
+3. DEV — Your AI Agent's Memory Is Not Its Source of Truth: The Hidden Risk of Stale Context  
+   https://dev.to/katul1512/your-ai-agents-memory-is-not-its-source-of-truth-the-hidden-risk-of-stale-context-2nkc
+
+4. Temporal Documentation — Durable Execution、Event History 与 Continue-As-New 相关说明  
+   https://docs.temporal.io/ai/featured/memory-state-stripe
+
+## 发布前核验清单
+
+- [ ] 核对 Temporal Python SDK 当前稳定版本与 Workflow / Activity API；本文未把示例伪代码包装成可直接运行的完整实现。
+- [ ] 复跑官方示例的 Worker Kill / Replay / Idempotency 测试，记录实际版本和运行结果。
+- [ ] 确认示例中的 Idempotency Key 基于 Run ID 的限制，避免将其误当成跨 Run 的业务唯一键。
+- [ ] 如果增加 Dagu 对比，必须以实际部署版本和源码验证能力，不凭概念类比下结论。
+- [ ] 所有物流示例均为通用场景，不代表任何真实客户或生产系统实现。
+- [ ] 发布前复核 Temporal 文档中 Event History Retention、Payload Limits、Continue-As-New 和 Determinism 的最新说明。
+
+## 适用边界声明
+
+本文以 Temporal 官方文档和公开教学示例为主要技术依据。Durable Execution 的抽象可以用于评估其他 Workflow Runtime，但具体恢复语义、历史记录、重试、等待和版本兼容行为取决于实现。本文中的状态表、Operation Identity 和故障注入清单属于工程设计建议，不是 Temporal 或 MCP 的标准定义。
