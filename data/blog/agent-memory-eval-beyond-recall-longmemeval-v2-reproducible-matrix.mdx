@@ -1,0 +1,481 @@
+---
+title: "Agent Memory 评估不能只看 Recall：从 LongMemEval-V2 到可复现实验矩阵"
+date: '2026-11-30'
+tags: ["Agent Memory", "AI Agent"]
+categories: ["AI Agent"]
+draft: false
+summary: "Agent Memory 工具横评最容易犯的错误，是把某个 Benchmark 的 Accuracy 当成产品总分，然后据此选型。"
+authors:
+  - default
+---
+
+## 摘要
+
+Agent Memory 工具横评最容易犯的错误，是把某个 Benchmark 的 Accuracy 当成产品总分，然后据此选型。
+
+这类数字只有在数据集、Reader Model、Embedding、Prompt、检索预算、Judge 和运行成本都可比时，才具有明确意义。否则，分数差异可能来自模型能力、Embedding 质量、上下文长度，甚至评测脚本，而不是 Memory Architecture 本身。
+
+生产级 Agent Memory 至少要回答五个问题：
+
+1. 它能否找回正确事实？
+2. 它能否理解事实随时间变化、发生冲突或需要拒答？
+3. 它能否在有限 Token Budget 下提供足够证据？
+4. 写入、检索和更新的成本与延迟是否可接受？
+5. 删除、隔离、审计和恢复等工程约束是否满足？
+
+本文结合 LongMemEval、LoCoMo、BEAM、LongMemEval-V2 和 MemDelta，建立一套从公开 Benchmark 到企业内部 Eval Gate 的评估方法。
+
+## 一、Memory 的质量不是一个 Recall 数字
+
+先区分三个经常被混在一起的指标。
+
+### 1. Retrieval Quality：找回了什么
+
+它回答的是：正确证据是否进入候选结果？
+
+常用指标包括：
+- Recall@K：相关证据是否出现在前 K 个结果中；
+- Precision@K：前 K 个结果中有多少是真正相关的；
+- MRR：第一个相关结果出现得有多靠前；
+- Evidence Coverage：回答所需证据是否完整。
+
+但 Retrieval Recall 高，不代表最终回答正确。检索到了过期事实、重复事实或相互矛盾的事实，仍然可能让 Agent 做出错误判断。
+
+### 2. Answer Quality：基于证据回答得是否正确
+
+它回答的是：Reader 是否正确理解和使用检索结果？
+
+需要关注：
+- Exact Match / F1 或任务适配的语义评分；
+- Temporal Correctness：是否选择了正确时间点的事实；
+- Contradiction Resolution：是否识别并解决冲突；
+- Abstention：没有足够证据时是否知道拒答；
+- Evidence Faithfulness：回答是否真的被证据支持。
+
+Answer Accuracy 同时受到 Memory、Reader Model、Prompt 和 Judge 影响。因此不能把最终 Accuracy 全部归因于 Memory。
+
+### 3. Operational Quality：能否在生产环境长期运行
+
+它回答的是：系统是否值得部署？
+
+至少要记录：
+- Ingestion Latency 与写入 Token / API 成本；
+- Query Latency 的 p50 / p95 / p99；
+- 每次查询注入 Context 的 Token 数；
+- Storage Growth 与索引维护成本；
+- Update / Delete 的传播时间；
+- Failure Rate、Retry Rate 和数据恢复情况；
+- 每千次会话的总成本，而不只是单次查询成本。
+
+生产选型应该看 Accuracy、Latency、Cost 和 Safety 的联合约束，而不是只看排行榜。
+
+## 二、先选对 Benchmark：不同数据集测的是不同能力
+
+### 1. LongMemEval V1：长期对话记忆的基础测试
+
+LongMemEval 提供 500 个问题，历史包含多个带时间戳的 Session。它重点覆盖：
+- Information Extraction；
+- Multi-Session Reasoning；
+- Knowledge Updates；
+- Temporal Reasoning；
+- Abstention。
+
+官方数据中的 question_type 进一步细分为六类，包括 user、assistant、preference、temporal、knowledge-update 和 multi-session。
+
+它适合回答：Agent 是否记住了用户过去说过什么，以及新事实是否替代了旧事实。
+
+但它主要面向对话助手的长期交互记忆，不等同于 Agent 在 Web、代码库或企业系统中积累操作经验。
+
+### 2. LoCoMo：长对话、事件和跨 Session 关系
+
+LoCoMo 的公开版本包含 10 段长对话，并提供：
+- Session 时间戳；
+- QA 问题与答案；
+- Evidence Dialog IDs；
+- Event Summary；
+- 可用于 RAG 的 Observation 和 Session Summary。
+
+它适合验证记忆系统是否能够把多个 Session 的事实联系起来，而不是只做单轮语义检索。
+
+### 3. BEAM：更长历史和更广的能力面
+
+BEAM 将历史扩展到 10M tokens，并覆盖 10 类能力，包括：
+- Information Extraction；
+- Multi-hop Reasoning；
+- Knowledge Update；
+- Temporal Reasoning；
+- Summarization；
+- Preference Following；
+- Abstention；
+- Contradiction Resolution；
+- Event Ordering；
+- Instruction Following。
+
+这类测试更接近长期运行的 Agent：系统需要在大量历史中保留重要信息，同时正确处理时间、冲突和指令。
+
+但更大的数据集不自动意味着更接近你的生产流量。它仍然是公开任务分布，不能代替企业自己的 Domain Eval。
+
+### 4. LongMemEval-V2：从“记住用户”转向“记住环境经验”
+
+V2 的变化尤其值得关注。
+
+它面向 Web / Enterprise Agent 的长轨迹经验，包含 451 道人工整理问题、最多 500 条轨迹，最大历史规模达到 115M tokens。它覆盖：
+- Static State Recall；
+- Dynamic State Tracking；
+- Workflow Knowledge；
+- Environment Gotchas；
+- Premise Awareness。
+
+这意味着 Memory 的目标不再只是记住“用户喜欢什么”，还要记住：
+- 某个系统的页面结构和操作入口；
+- 某个状态如何随着操作变化；
+- 完成某类任务需要哪些步骤；
+- 某个环境有哪些反复出现的失败模式；
+- 在当前环境下哪些看似合理的假设其实不成立。
+
+V2 与 V1 的任务定义不同，不能把两个版本的 Accuracy 放进同一张排行榜直接比较。
+
+## 三、Benchmark 之间不能直接拼排行榜
+
+一个典型的错误做法：
+
+- A 产品在 LongMemEval 得到 94%；
+- B 产品在 LoCoMo 得到 92%；
+- C 产品在 BEAM 得到 80%；
+- 然后按分数排序。
+
+这没有意义。它们可能使用不同的数据、Reader Model、Embedding、Prompt、Top-K、Judge 和成本预算。
+
+MemDelta 的研究展示了这种混淆：在其 LongMemEval-S 设置中，仅更换 Embedding 就能改变系统排名。也就是说，某个系统看起来比 RAG 高十几个百分点，可能并不是 Memory 架构本身更好，而是 Baseline 使用了较弱的 Embedding。
+
+公平比较至少需要固定以下变量：
+
+| 变量 | 必须固定或完整披露的内容 |
+|---|---|
+| Dataset | 数据版本、清洗版本、样本范围 |
+| Reader Model | 模型名称、版本、Reasoning 配置 |
+| Embedding | 模型名称、维度、版本 |
+| Ingestion | Chunking、Extraction Prompt、写入策略 |
+| Retrieval | Top-K、Reranker、Filter、Token Budget |
+| Answer Prompt | System Prompt、模板版本 |
+| Judge | Judge Model、评分 Prompt、规则 |
+| Runtime | 硬件、并发、网络、缓存策略 |
+| Randomness | Seed、重复次数、置信区间 |
+
+如果要比较 Architecture，就尽量保持 Reader、Embedding、Prompt、数据和预算一致。
+
+如果比较的是“完整产品”，可以允许每个产品使用自己的模型栈，但必须把它定义为 End-to-End Product Comparison，而不是 Memory Architecture Comparison。
+
+两种实验都可以做，但不能混成一个结论。
+
+## 四、建立三层评估架构
+
+建议把 Memory Evaluation Pipeline 分为三层。
+
+```text
+                 Evaluation Controller
+                         |
+          +--------------+--------------+
+          |              |              |
+          v              v              v
+    Dataset Layer   System Layer   Scoring Layer
+          |              |              |
+          v              v              v
+   LongMemEval      Memory Adapter   Retrieval Metrics
+   LoCoMo           Ingestion        Answer Metrics
+   BEAM             Search           Cost Metrics
+   LongMemEval-V2   Update/Delete    Safety Metrics
+          |              |              |
+          +--------------+--------------+
+                         |
+                         v
+                  Result Registry
+                         |
+                         v
+             CI Gate / Model Comparison
+```
+
+### 1. Dataset Layer
+
+每个测试样本至少包含：
+- case_id；
+- dataset_name；
+- dataset_version；
+- history / trajectory；
+- query；
+- expected_answer；
+- evidence_ids；
+- expected_behavior；
+- question_type。
+
+对于业务数据，还要包含：
+- tenant_id；
+- domain_entity_id；
+- event_time；
+- ingestion_time；
+- expected_latest_value；
+- allowed_abstention。
+
+注意：测试数据需要脱敏，并且不要将真实生产 Secret 或客户信息直接导入公共 Benchmark。
+
+### 2. System Adapter Layer
+
+不同 Memory 系统需要统一成相同接口，避免评测代码为某个产品写特殊逻辑。
+
+例如：
+
+```python
+from typing import Protocol, Sequence
+
+class MemoryAdapter(Protocol):
+    def reset(self) -> None:
+        ...
+
+    def ingest(self, session_id: str, content: str, event_time: str) -> None:
+        ...
+
+    def search(self, query: str, top_k: int) -> Sequence[dict]:
+        ...
+
+    def update(self, memory_id: str, content: str) -> None:
+        ...
+
+    def delete(self, memory_id: str) -> None:
+        ...
+```
+
+这只是应用层评测接口，不是任何 Memory 产品的官方 API。
+
+每个 Adapter 需要明确：
+- 写入是否异步；
+- search 返回的是原文、摘要还是结构化事实；
+- 是否能提供来源和时间戳；
+- update/delete 是否真正生效；
+- reset 是否清空所有派生索引；
+- 是否有独立的 Tenant Scope。
+
+如果某个产品不支持 update 或 delete，不要伪造一个成功结果，应将该能力标记为 unsupported，并在能力矩阵中明确展示。
+
+### 3. Scoring Layer
+
+评分要分层输出，不能只生成一个 total_score。
+
+建议至少生成：
+
+```json
+{
+  "run_id": "memory-eval-2026-11-28-001",
+  "dataset": "LongMemEval-V1",
+  "dataset_version": "cleaned-release",
+  "reader_model": "FIXED_READER_MODEL",
+  "embedding_model": "FIXED_EMBEDDING_MODEL",
+  "top_k": 20,
+  "context_budget_tokens": 8000,
+  "metrics": {
+    "answer_accuracy": null,
+    "evidence_recall_at_k": null,
+    "evidence_precision_at_k": null,
+    "temporal_accuracy": null,
+    "abstention_precision": null,
+    "query_latency_p95_ms": null,
+    "ingestion_cost_per_session": null,
+    "tokens_per_query": null,
+    "delete_success_rate": null
+  }
+}
+```
+
+这里的 null 是待实际实验填入的字段，不是测试结果。任何没有真实测量的值都应该保持为空。
+
+## 五、必须增加生产领域的 Domain Eval
+
+公开 Benchmark 可以验证通用能力，但企业系统还有自己的业务语义。
+
+以物流场景为例，假设一个 Shipment 在不同时间发生以下事件：
+
+```text
+09:00  status = In Transit
+10:15  ETA = 2026-11-30
+11:20  status = Delayed
+12:10  ETA = 2026-12-01
+15:30  status = Delivered
+```
+
+一个合格的 Memory 系统应该正确回答：
+
+| 问题 | 期望行为 |
+|---|---|
+| 当前状态是什么？ | Delivered |
+| 11:00 时 ETA 是什么？ | 2026-11-30 |
+| ETA 为什么发生变化？ | 返回 10:15 与 12:10 的事件证据 |
+| 是否曾经延误？ | Yes，并引用 11:20 事件 |
+| 当前是否仍然延误？ | 不能把历史 Delayed 当成当前状态 |
+| 如果没有 15:30 事件会怎样？ | 根据最后一个有效事实回答，并注明时间边界 |
+
+这类测试比“能不能找回某句话”更接近真实业务。
+
+还要测试：
+- 旧值被新值替代；
+- 两个来源给出不同值；
+- 事件时间与写入时间不同；
+- 延迟到达的旧事件不能覆盖新状态；
+- 删除后的敏感事实不能再次被检索；
+- 不同 Tenant 的记忆不能互相泄漏；
+- 没有证据时 Agent 必须拒答。
+
+这些是企业 Domain Eval 的关键部分。
+
+## 六、工程上应该如何运行一次公平评测
+
+可以先使用公开的 Mem0 Memory Benchmarks 仓库熟悉流程，再逐步加入自己的 Adapter。
+
+### 1. 启动开源评测环境
+
+```bash
+git clone https://github.com/mem0ai/memory-benchmarks.git
+cd memory-benchmarks
+
+pip install -r requirements.txt
+
+cp .env.example .env
+# 在本地 .env 中配置评测所需的 API Key
+
+docker compose up -d
+```
+
+默认 OSS 服务通过 Docker Compose 启动，并使用 Qdrant 作为向量存储。具体模型配置应以仓库当前 README 和 configs 为准。
+
+### 2. 运行 LongMemEval
+
+```bash
+python -m benchmarks.longmemeval.run \
+  --project-name local-memory-baseline \
+  --backend oss \
+  --all-questions
+```
+
+### 3. 运行 LoCoMo
+
+```bash
+python -m benchmarks.locomo.run \
+  --project-name local-memory-baseline
+```
+
+### 4. 保存并比较结果
+
+每次运行都应该保留：
+- Git Commit；
+- Dataset Version；
+- Model / Embedding Version；
+- Prompt Hash；
+- 配置文件；
+- 原始输出；
+- 每题评分；
+- Latency / Token / Cost；
+- 失败样本。
+
+不要只保存 README 中的一行总分。只有逐题结果和配置快照，才能在版本升级后解释为什么分数变化。
+
+注意：上述命令来自 Mem0 公开评测仓库的使用方式。它是一个可运行的起点，不代表该仓库的默认配置适合所有产品，也不意味着已经在本次任务中执行过实验。
+
+## 七、把评测结果变成 CI Gate
+
+建议采用四类 Gate。
+
+### Gate A：能力门槛
+
+- 核心事实提取不能明显退化；
+- 时间推理和知识更新必须单独统计；
+- 冲突解决不能只依赖最后写入顺序；
+- 无证据问题必须支持拒答；
+- 多 Session 问题需要单独观察。
+
+### Gate B：成本和延迟
+
+- 记录 Ingestion Cost；
+- 记录 Query Cost；
+- 记录 p50 / p95 / p99；
+- 固定 Context Budget；
+- 同时比较质量与成本，不要单独追求最低 Token。
+
+### Gate C：安全与数据治理
+
+- Tenant Isolation；
+- Sensitive Memory Filtering；
+- Delete Propagation；
+- Stale Fact Detection；
+- Source Attribution；
+- Auditability。
+
+### Gate D：可重复性
+
+- 数据集和代码有版本；
+- 评测配置有 Hash；
+- 固定模型和 Prompt；
+- 至少进行多次运行；
+- 对关键指标给出置信区间；
+- 失败样本可以复现。
+
+对于关键生产能力，不建议只依赖一次 LLM Judge。可以将确定性断言、Evidence ID 校验和人工抽样结合起来。
+
+## 八、如何解读结果，而不是只看排行榜
+
+建议输出二维或三维比较：
+
+| 维度 | 需要回答的问题 |
+|---|---|
+| Accuracy | 是否回答正确？ |
+| Evidence | 是否找到真正支持答案的证据？ |
+| Cost | 每次查询和每次写入花费多少？ |
+| Latency | 查询是否满足交互时延？ |
+| Freshness | 新事实生效需要多久？ |
+| Consistency | 冲突和旧事实如何处理？ |
+| Governance | 删除、隔离、审计是否可靠？ |
+
+例如：
+- 高 Accuracy、极高 Latency：适合离线分析，不一定适合交互 Agent；
+- 高 Recall、低 Precision：可能把太多噪声塞进 Context；
+- 高 Accuracy、低 Freshness：在频繁变化的业务场景中仍然危险；
+- 低成本、无法删除：不适合有严格数据治理要求的场景；
+- 单一 Benchmark 高分、Domain Eval 失败：不应进入生产。
+
+不要为了一个排行榜总分，把所有指标压成一个权重不透明的综合分数。
+
+## 九、结论：先定义失败，再选择 Memory
+
+我的建议是采用以下评估顺序：
+
+1. 明确业务需要记住什么，以及哪些事实不能被记住；
+2. 选择 LongMemEval、LoCoMo、BEAM 或 LongMemEval-V2 中与目标能力匹配的公开基准；
+3. 建立 No-Memory、Full-Context、BM25 / RAG 等 Baseline；
+4. 固定 Reader、Embedding、Prompt、数据版本和 Token Budget；
+5. 分别测量 Retrieval、Answer、Cost、Latency；
+6. 加入业务自己的 Temporal、Conflict、Deletion 和 Tenant Isolation 测试；
+7. 将关键能力做成 CI Gate；
+8. 只有在结果可重复、成本可接受、治理边界明确后，才决定采用哪一种 Memory Architecture。
+
+最后要记住：
+
+**Memory Benchmark 测的是系统在特定任务上的表现，不是产品的绝对能力。**
+
+一个真正适合生产的 Agent Memory，不仅要记得准，还要知道事实何时失效、冲突时如何处理、没有证据时何时拒答，以及每一次记忆操作能否被审计和复现。
+
+## 十、研究边界与发布前核验
+
+- 本文没有声称运行过 LongMemEval、LoCoMo、BEAM 或 LongMemEval-V2 实验。
+- 所有论文和项目中的分数均属于来源方报告，不代表本项目实测。
+- Mem0 Cloud 与 OSS 的结果必须分开；官方仓库明确存在不同模型配置和运行路径。
+- LongMemEval V1 与 V2 的任务定义不同，不可直接比较排行榜。
+- BEAM 的论文项目主页标注 ICLR 2026；正式发布前应再次核对论文版本、数据和代码。
+- MemDelta 的结论应限定在其研究设置，不能推广为所有产品的普遍结论。
+- 评测脚本、模型名称和命令行参数可能变化，发布前需要在干净环境中实际执行。
+- 示例中的物流事件是虚构测试数据，不是生产测量或客户数据。
+
+## 参考资料
+1. LongMemEval-V2：https://github.com/xiaowu0162/LongMemEval-V2
+2. LongMemEval V1：https://github.com/xiaowu0162/LongMemEval
+3. LoCoMo：https://github.com/snap-research/LoCoMo
+4. BEAM：https://mohammadtavakoli78.github.io/beam-light/
+5. MemDelta：https://arxiv.org/abs/2606.29914
+6. Mem0 Memory Benchmarks：https://github.com/mem0ai/memory-benchmarks
+7. Mnemosyne Bench：https://github.com/MnemosyneOS/mnemosyne-bench
