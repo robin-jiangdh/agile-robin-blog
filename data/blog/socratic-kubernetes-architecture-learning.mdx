@@ -1,0 +1,96 @@
+---
+title: "和 AI 陪练学 K8s 架构：一次苏格拉底式学习实录"
+date: '2026-12-01'
+tags: ["Kubernetes", "学习方法", "AI 陪练"]
+categories: ["学习实录"]
+draft: true
+summary: "不听课、一次一题、答错就追问：用苏格拉底式陪练学 K8s 架构，5 个子技能从 28% 到 48% 的过程记录——包括四次关键纠偏、一张自己画的对象关系图，和还没学完的部分。"
+authors:
+  - default
+---
+
+## 为什么这样学
+
+学 K8s 架构这件事，我给自己定的验收是两条：画出对象关系图，用自己的话解释调度和期望状态。Antigravity 曾经自动写过一份很全的草稿，Mermaid 图、九大对象、调度流水线、调谐循环，什么都有。但那份是它写的，不是我的——看过不等于懂了。
+
+所以我换了一种学法：苏格拉底式陪练。规则很简单，导师不讲课，一次只问一题；答对了偶尔唱反调，答错了用更窄的问题逼出矛盾，实在过不去才直接讲，讲完换个角度重测。学之前先诊断，画一张技能图；水平变化就重画一次。
+
+诊断分了 5 个子技能，初始 28%。三轮对话（11 月 17 日到 11 月 24 日）之后，到了 48%：
+
+```
+Topic: K8s 架构与核心对象              overall: █████░░░░░ 48%
+-----------------------------------------------------------------
+1 控制平面四件套        [████......]  2/5
+2 Node 三件套           [██........]  1/5
+3 核心对象层级          [████████..]  4/5
+4 调度全链路            [██████....]  3/5  <- current focus
+5 期望状态与调谐循环    [████......]  2/5
+-----------------------------------------------------------------
+```
+
+下面是这几轮里真正让我长记性的四次纠偏。每一处，我第一遍都答错了。
+
+## 纠偏一：Pod 是谁创建的？
+
+我的第一反应是：Pod 对象应该是 kubelet 创建的。导师只问了一句：kubelet 在每台节点上都有一个，一个还没分配节点的 Pod，是哪台节点上的 kubelet 来创建它？
+
+答不上来。我改口说控制平面节点的 kubelet。还是不对。直接讲完之后我才建立起正确的链条：
+
+Pod 对象是用户（kubectl）或者控制器（比如 ReplicaSet controller）通过 apiserver 创建的，创建时还没有节点，是 Pending 状态；scheduler 看到没分配节点的 Pod，把它绑到某个节点；那台节点上的 kubelet 监听到"分给我的 Pod"，才去拉镜像、起容器。kubelet 是执行者，不是创建者。
+
+apiserver 是 etcd 的唯一读写口，认证、鉴权、准入检查都在写之前完成。scheduler、controller-manager、kubelet 只跟 apiserver 说话——这个"所有消息都经过 apiserver"的模式，后面反复出现。
+
+## 纠偏二：Deployment 自己会干活吗？
+
+镜像版本改了，Deployment 怎么做？我说：更新资源版本，拉新版本部署，旧版本按策略下线。方向对了，但导师追问：新版本 Pod 是谁创建的？
+
+我先答 apiserver，又答 Deployment 自己。两次都错。关键一问是：Deployment 这个对象本身会动吗？它只是一份存在 etcd 里的期望描述，还是一个会主动干活的进程？
+
+答案是前者。对象是死的描述，controller 是活的执行者：Deployment controller 发现镜像变了，通过 apiserver 创建新的 ReplicaSet，再逐步放大新 RS、缩小旧 RS；ReplicaSet controller 发现数量不足，通过 apiserver 补 Pod。换个角度验证：如果把 kube-controller-manager 整个停掉，再改 Deployment 的镜像，新的 ReplicaSet 不会出现——期望状态改了，但没人执行，集群就停在原地。
+
+## 纠偏三：Service 到底管谁？
+
+我说 Service 管 ReplicaSet，靠 ReplicaSet 找后端 Pod。导师问：Service 靠什么找到后端 Pod？是看 Pod 身上的标签，还是看它属于哪个 ReplicaSet？
+
+我坚持了两次"按 ReplicaSet 找"，都被否了。直接讲完之后，验证题是：手工 kubectl run 一个带 app=web 标签的 Pod，不属于任何 ReplicaSet，Service 能把它当后端吗？能。只要标签对得上，Service 不管 Pod 是谁建的。
+
+Service 靠标签选择器直接找 Pod，根本不知道 ReplicaSet 的存在。Endpoints 里面的 IP 列表是 Endpoints controller 盯着 Service 的 selector 写进去的；CoreDNS 也是通过 watch 一直看着 apiserver，Service 一创建它就收到通知、自己生成 DNS 记录。两条线都是"别人看着 apiserver 干活"，Service 自己什么都不做。再验证一次：如果把 CoreDNS 整个停掉，Service 还能正常创建，也能通过 ClusterIP 访问，只是不可以通过服务名访问——DNS 只是寻址手段，转发是 kube-proxy 的事。
+
+## 纠偏四：ConfigMap 改了，跑着的 Pod 会变吗？
+
+我说 ConfigMap 在容器启动时注入，运行时不会动态更新。只对了一半：环境变量确实是这样。导师追问：如果 ConfigMap 是以文件挂进容器的，改了之后会怎么样？
+
+挂成文件的会更新——kubelet 会把新内容同步进容器。但文件变了不等于应用变了：已经读进内存的配置不会跟着变，应用要么重新读取，要么 watch 文件变更。分界线在这里：K8s 只负责把文件更新到位，读不读是应用自己的事。
+
+## 对象关系图（我自己画的）
+
+第 3 个子技能收尾时，我用自己的话写出了这张图：
+
+- Deployment → 管理 ReplicaSet，ReplicaSet → 管理 Pod
+- Pod（一组带相同标签的 Pod）← 被 Service 选中，Service → 对应 Endpoints
+- ConfigMap → 被 Pod 引用；ConfigMap 是独立资源，Deployment 的 Pod template 里通过名字引用 ConfigMap
+
+图里还没放 Namespace 和 Secret，复习时补。这是验收第一项，算独立过关了。
+
+## 调度链：已经验过的部分
+
+调度子技能目前 3/5，链条的每一块都验过，但还没完整叙述过一遍。已确认的部分：
+
+1. scheduler 看到 Pending 的 Pod，先过滤、再打分。过滤是硬性的一票否决：资源不足（要 4 核只剩 1 核直接淘汰）、taint 与 toleration、亲和性。
+2. 打分是多个因素加权：节点资源占用率是其中一项；占用率相同的情况下，有镜像缓存的节点分数更高，启动更快。
+3. scheduler 选好节点后写绑定（nodeName），kubelet 自己 watch apiserver，看哪些 Pod 分给了自己，然后拉起容器。
+
+## 还没学完的
+
+诚实地记下来，免得这篇草稿看起来像学完了：
+
+- 对象关系图还没放进 Namespace 和 Secret。
+- 调度全链路还没完整叙述过一遍（第四节就是目前的全部）。
+- 第 5 个子技能"期望状态与调谐循环"只到 2/5：对象是死的描述、controller 是活的执行者这个直觉有了，但调谐循环的完整机制（spec 与 status 的比对、水平触发、幂等）还没系统地过。
+- 第 1 个子技能"控制平面四件套" 2/5，第 2 个"Node 三件套" 1/5，都还没展开。
+
+## 这种学法的一点体会
+
+最有用的不是答案，是被追问时答不上来的那一下。"哪台节点上的 kubelet 来创建它"这个问题，比"kubelet 不创建 Pod 对象"这句话记得牢得多。答错两次之后再听讲解，概念落点完全不一样——因为你已经亲手摸到过自己直觉的边界。
+
+学习未完，本文是草稿。学完调度叙述和调谐循环后，再回来续写，到时把 `draft` 改成 `false`。
