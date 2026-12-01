@@ -26,6 +26,9 @@ export default function PostLayout({ content, next, prev, children }: LayoutProp
         <div>
           <header>
             <div className="space-y-1 border-b border-gray-200 pb-10 text-center dark:border-gray-700">
+              <div>
+                <PageTitle>{title}</PageTitle>
+              </div>
               <dl>
                 <div>
                   <dt className="sr-only">Published</dt>
@@ -34,14 +37,13 @@ export default function PostLayout({ content, next, prev, children }: LayoutProp
                   </dd>
                 </div>
               </dl>
-              <div>
-                <PageTitle>{title}</PageTitle>
-              </div>
             </div>
           </header>
           <div className="divide-y divide-gray-200 pb-8 dark:divide-gray-700">
             <div className="pb-8">
-              <div className="prose dark:prose-invert max-w-none pt-10 pb-8">{children}</div>
+              <div className="prose dark:prose-invert mx-auto max-w-[65ch] pt-10 pb-8">
+                {children}
+              </div>
             </div>
             {siteMetadata.comments && (
               <div className="pt-8 pb-8 text-center text-gray-700 dark:text-gray-300" id="comment">

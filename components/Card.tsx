@@ -6,7 +6,7 @@ const Card = ({ title, description, imgSrc, href }) => (
     <div
       className={`${
         imgSrc && 'h-full'
-      } hover:border-primary-200 dark:hover:border-primary-800 overflow-hidden rounded-md border-2 border-gray-200/60 transition-all duration-200 ease-[cubic-bezier(0.25,0.1,0.25,1)] hover:-translate-y-1 hover:scale-[1.01] dark:border-gray-700/60`}
+      } hover:border-primary-200 dark:hover:border-primary-800 overflow-hidden rounded-md border-2 border-gray-200/60 transition-[transform,opacity] duration-180 ease-out hover:-translate-y-1 hover:scale-[1.01] dark:border-gray-700/60`}
     >
       {imgSrc &&
         (href ? (

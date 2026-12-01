@@ -13,23 +13,16 @@ export default function Home({ posts }: { posts: CoreContent<Blog>[] }) {
 
   return (
     <>
-      <LabHero postCount={posts.length} />
-      <div className="border-t border-gray-200 dark:border-gray-800">
-        <div className="flex items-center justify-between gap-4 pt-8">
-          <h2 className="text-2xl font-semibold tracking-normal text-gray-950 dark:text-gray-50">
-            Latest Posts
-          </h2>
-        </div>
-        <PostFeed posts={displayPosts} />
-      </div>
+      <LabHero />
+      <PostFeed posts={displayPosts} />
       {posts.length > MAX_DISPLAY && (
         <div className="flex justify-end pt-4 text-sm font-medium">
           <Link
             href="/blog"
-            className="text-gray-950 underline underline-offset-4 dark:text-gray-50"
+            className="text-primary-700 dark:text-primary-400 underline underline-offset-4"
             aria-label="View all posts"
           >
-            All Posts
+            All posts
           </Link>
         </div>
       )}

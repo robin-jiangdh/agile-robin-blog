@@ -8,7 +8,7 @@ const SearchButton = () => {
     return (
       <button
         aria-label="Search"
-        className="group/button hover:bg-muted hover:text-foreground dark:hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-ring/50 inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-sm font-medium text-gray-900 transition-all outline-none select-none focus-visible:ring-3 dark:text-gray-100"
+        className="group/button hover:bg-muted hover:text-foreground dark:hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-ring/50 inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-sm font-medium text-gray-900 transition-[transform,opacity] duration-180 ease-out outline-none select-none focus-visible:ring-3 dark:text-gray-100"
         onClick={openSearchDialog}
         type="button"
       >

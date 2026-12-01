@@ -1,8 +1,7 @@
 import Image from 'next/image'
-import { Code2, ExternalLink, History, Mail, MapPin } from 'lucide-react'
+import { ExternalLink, Mail, MapPin } from 'lucide-react'
 import Comments from '@/components/Comments'
 import ScrollReveal from '@/components/ScrollReveal'
-import { Badge } from '@/components/ui/badge'
 import { Separator } from '@/components/ui/separator'
 import { profile } from '@/data/profile'
 
@@ -13,27 +12,11 @@ const skillGroups = [
   { title: 'Deployment', items: profile.skills.deployment },
 ]
 
-function SectionTitle({
-  icon: Icon,
-  title,
-  eyebrow,
-}: {
-  icon: typeof Code2
-  title: string
-  eyebrow: string
-}) {
+function SectionTitle({ title }: { title: string }) {
   return (
-    <div className="mb-6 flex items-end justify-between gap-4">
-      <div>
-        <p className="mb-2 flex items-center gap-2 text-xs font-medium tracking-widest text-gray-500 uppercase dark:text-gray-400">
-          <Icon className="size-3.5" aria-hidden="true" />
-          {eyebrow}
-        </p>
-        <h2 className="text-2xl font-semibold tracking-normal text-gray-950 dark:text-gray-50">
-          {title}
-        </h2>
-      </div>
-    </div>
+    <h2 className="mb-6 text-2xl font-semibold tracking-[-0.02em] text-gray-950 dark:text-gray-50">
+      {title}
+    </h2>
   )
 }
 
@@ -41,21 +24,17 @@ function ProfileHero() {
   return (
     <section className="grid gap-8 pt-10 pb-12 md:grid-cols-[1fr_280px] md:items-end">
       <div className="max-w-3xl">
-        <div className="mb-5 flex flex-wrap gap-2">
-          {profile.interests.map((interest) => (
-            <Badge key={interest} variant="outline" className="h-6 rounded-md">
-              {interest}
-            </Badge>
-          ))}
-        </div>
-        <h1 className="text-4xl leading-tight font-semibold tracking-normal text-gray-950 sm:text-5xl dark:text-gray-50">
+        <h1 className="text-4xl leading-tight font-semibold tracking-[-0.02em] text-gray-950 sm:text-5xl dark:text-gray-50">
           {profile.name}
         </h1>
-        <p className="mt-3 text-lg text-gray-600 dark:text-gray-300">{profile.title}</p>
-        <p className="mt-6 max-w-2xl text-base leading-8 text-gray-700 dark:text-gray-300">
+        <p className="mt-4 text-sm text-gray-600 dark:text-gray-400">
+          {profile.interests.join(' / ')}
+        </p>
+        <p className="mt-3 text-base text-gray-600 dark:text-gray-300">{profile.title}</p>
+        <p className="mt-6 max-w-[65ch] text-base leading-8 text-gray-700 dark:text-gray-300">
           {profile.intro}
         </p>
-        <blockquote className="mt-8 border-l border-gray-300 pl-4 text-sm leading-7 text-gray-500 dark:border-gray-700 dark:text-gray-400">
+        <blockquote className="mt-8 border-l border-gray-300 pl-4 text-base leading-7 text-gray-500 dark:border-gray-700 dark:text-gray-400">
           {profile.quote}
         </blockquote>
         <div className="mt-8 flex flex-wrap gap-3">
@@ -65,7 +44,7 @@ function ProfileHero() {
               href={link.href}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex h-9 items-center gap-2 rounded-md border border-gray-200 px-3 text-sm font-medium text-gray-700 transition hover:border-gray-300 hover:bg-gray-50 dark:border-gray-800 dark:text-gray-200 dark:hover:border-gray-700 dark:hover:bg-gray-900"
+              className="text-primary-700 dark:text-primary-400 inline-flex items-center gap-2 text-sm font-medium hover:underline"
             >
               <ExternalLink className="size-4" aria-hidden="true" />
               {link.label}
@@ -74,7 +53,7 @@ function ProfileHero() {
           {profile.email ? (
             <a
               href={`mailto:${profile.email}`}
-              className="inline-flex h-9 items-center gap-2 rounded-md border border-gray-200 px-3 text-sm font-medium text-gray-700 transition hover:border-gray-300 hover:bg-gray-50 dark:border-gray-800 dark:text-gray-200 dark:hover:border-gray-700 dark:hover:bg-gray-900"
+              className="text-primary-700 dark:text-primary-400 inline-flex items-center gap-2 text-sm font-medium hover:underline"
             >
               <Mail className="size-4" aria-hidden="true" />
               Email
@@ -98,18 +77,18 @@ function ProfileHero() {
 function SkillMatrix() {
   return (
     <section className="py-10">
-      <SectionTitle icon={Code2} eyebrow="Stack" title="Template stack" />
-      <div className="grid gap-px overflow-hidden rounded-lg border border-gray-200 bg-gray-200 md:grid-cols-2 dark:border-gray-800 dark:bg-gray-800">
+      <SectionTitle title="Template stack" />
+      <div className="grid gap-6 md:grid-cols-2">
         {skillGroups.map((group) => (
-          <div key={group.title} className="bg-white p-5 dark:bg-gray-950">
+          <div key={group.title} className="border-t border-gray-200 pt-5 dark:border-gray-800">
             <h3 className="mb-4 text-sm font-semibold text-gray-950 dark:text-gray-50">
               {group.title}
             </h3>
             <div className="flex flex-wrap gap-2">
               {group.items.map((item) => (
-                <Badge key={item} variant="secondary" className="h-6 rounded-md">
+                <span key={item} className="text-base text-gray-700 dark:text-gray-300">
                   {item}
-                </Badge>
+                </span>
               ))}
             </div>
           </div>
@@ -122,11 +101,14 @@ function SkillMatrix() {
 function SiteHistory() {
   return (
     <section className="py-10">
-      <SectionTitle icon={History} eyebrow="Guide" title="How to adapt this template" />
+      <SectionTitle title="How to adapt this template" />
       <div className="grid gap-8 lg:grid-cols-[1fr_320px]">
         <ol className="space-y-4 border-l border-gray-200 pl-5 dark:border-gray-800">
           {profile.siteHistory.map((item) => (
-            <li key={item} className="relative text-sm leading-7 text-gray-700 dark:text-gray-300">
+            <li
+              key={item}
+              className="relative text-base leading-7 text-gray-700 dark:text-gray-300"
+            >
               <span className="absolute top-2 -left-[25px] size-2 rounded-full bg-gray-950 dark:bg-gray-50" />
               {item}
             </li>
@@ -134,14 +116,11 @@ function SiteHistory() {
         </ol>
         <div className="space-y-3">
           {profile.siteStackNotes.map((note) => (
-            <div
-              key={note.title}
-              className="rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-950"
-            >
+            <div key={note.title} className="border-t border-gray-200 pt-4 dark:border-gray-800">
               <h3 className="text-sm font-semibold text-gray-950 dark:text-gray-50">
                 {note.title}
               </h3>
-              <p className="mt-2 text-sm leading-6 text-gray-600 dark:text-gray-400">
+              <p className="mt-2 text-base leading-7 text-gray-600 dark:text-gray-400">
                 {note.description}
               </p>
             </div>

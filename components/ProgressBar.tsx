@@ -10,17 +10,17 @@ export default function ProgressBar() {
 
   useEffect(() => {
     const bar = barRef.current
-    if (!bar) return
+    if (!bar || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
 
     let cancelled = false
 
     const run = async () => {
       const steps = [
-        { scaleX: 0.25, opacity: 1, duration: 80 },
-        { scaleX: 0.55, duration: 120 },
+        { scaleX: 0.25, opacity: 1, duration: 140 },
+        { scaleX: 0.55, duration: 140 },
         { scaleX: 0.82, duration: 150 },
-        { scaleX: 0.96, duration: 250 },
-        { scaleX: 1, duration: 50 },
+        { scaleX: 0.96, duration: 180 },
+        { scaleX: 1, duration: 140 },
       ]
 
       for (const step of steps) {

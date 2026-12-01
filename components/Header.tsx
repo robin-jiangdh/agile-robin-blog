@@ -8,39 +8,39 @@ import SearchButton from './SearchButton'
 
 const Header = () => {
   let headerClass =
-    'flex items-center w-full bg-white dark:bg-gray-950 justify-between py-6 md:py-10'
+    'flex w-full items-center justify-between gap-3 border-b border-gray-200 bg-white py-5 dark:border-gray-800 dark:bg-gray-950'
   if (siteMetadata.stickyNav) {
     headerClass += ' sticky top-0 z-50'
   }
 
   return (
     <header className={headerClass}>
-      <Link href="/" aria-label={siteMetadata.headerTitle}>
-        <div className="flex items-center justify-between">
-          <div className="mr-3 h-10 w-10 shrink-0 text-gray-900 dark:text-gray-100 [&_svg]:h-full [&_svg]:w-full">
-            <Logo />
-          </div>
-          {typeof siteMetadata.headerTitle === 'string' ? (
-            <div className="hidden h-5 text-3xl font-semibold sm:block">{siteMetadata.title}</div>
-          ) : (
-            siteMetadata.headerTitle
-          )}
+      <Link
+        href="/"
+        aria-label={siteMetadata.headerTitle}
+        className="flex shrink-0 items-center gap-3"
+      >
+        <div className="h-9 w-9 shrink-0 text-gray-900 dark:text-gray-100 [&_svg]:h-full [&_svg]:w-full">
+          <Logo />
         </div>
+        <span className="text-2xl leading-tight font-semibold tracking-[-0.03em] text-gray-950 dark:text-gray-50">
+          {typeof siteMetadata.headerTitle === 'string'
+            ? siteMetadata.title
+            : siteMetadata.headerTitle}
+        </span>
       </Link>
-      <div className="flex items-center space-x-4 leading-5 sm:-mr-6 sm:space-x-6">
-        <div className="no-scrollbar hidden max-w-40 items-center gap-x-4 overflow-x-auto sm:flex md:max-w-72 lg:max-w-96">
-          {headerNavLinks
-            .filter((link) => link.href !== '/')
-            .map((link) => (
-              <Link
-                key={link.title}
-                href={link.href}
-                className="hover:text-primary-500 dark:hover:text-primary-400 after:bg-primary-500 relative m-1 font-medium text-gray-900 transition-colors duration-200 after:absolute after:-bottom-0.5 after:left-0 after:h-[2px] after:w-0 after:transition-all after:duration-300 hover:after:w-full dark:text-gray-100"
-              >
-                {link.title}
-              </Link>
-            ))}
-        </div>
+      <div className="flex shrink-0 items-center gap-3 sm:gap-5">
+        <nav aria-label="Main navigation" className="hidden items-center gap-5 text-sm sm:flex">
+          {headerNavLinks.map((link) => (
+            <Link
+              key={link.title}
+              href={link.href}
+              className="hover:text-primary-700 dark:hover:text-primary-400 font-medium whitespace-nowrap text-gray-600 dark:text-gray-300"
+            >
+              {link.title}
+            </Link>
+          ))}
+        </nav>
         <SearchButton />
         <ThemeSwitch />
         <MobileNav />

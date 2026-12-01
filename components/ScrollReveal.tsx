@@ -15,12 +15,12 @@ export default function ScrollReveal({
 
   useEffect(() => {
     const el = ref.current
-    if (!el) return
+    if (!el || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
 
     const observer = new IntersectionObserver(
       ([entry]) => {
         if (entry.isIntersecting) {
-          el.style.animation = `scroll-reveal 0.5s cubic-bezier(0.25,0.1,0.25,1) ${delay}s forwards`
+          el.classList.add('animate-scroll-reveal')
           observer.disconnect()
         }
       },
@@ -32,7 +32,7 @@ export default function ScrollReveal({
   }, [delay])
 
   return (
-    <div ref={ref} className={className} style={{ opacity: 0, transform: 'translateY(24px)' }}>
+    <div ref={ref} className={className}>
       {children}
     </div>
   )

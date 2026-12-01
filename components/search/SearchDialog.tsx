@@ -169,7 +169,7 @@ export function SearchDialog({ isOpen, onClose, searchConfig }: SearchDialogProp
             />
           </div>
           <div
-            className="mt-3 flex flex-col gap-2 text-xs text-gray-500 sm:flex-row sm:items-center sm:justify-between dark:text-gray-400"
+            className="mt-3 flex flex-col gap-2 text-sm text-gray-500 sm:flex-row sm:items-center sm:justify-between dark:text-gray-400"
             id="site-search-help"
           >
             <span>{resultLabel}</span>
@@ -217,7 +217,7 @@ export function SearchDialog({ isOpen, onClose, searchConfig }: SearchDialogProp
             ))}
         </div>
 
-        <div className="flex items-center justify-between border-t border-gray-200 bg-gray-50 px-4 py-3 text-xs text-gray-500 dark:border-gray-800 dark:bg-gray-900/70 dark:text-gray-400">
+        <div className="flex items-center justify-between border-t border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-500 dark:border-gray-800 dark:bg-gray-900/70 dark:text-gray-400">
           <span>Local index</span>
           <span>
             {documents.length ? `${documents.length} posts indexed` : 'Ready on first open'}
@@ -294,7 +294,7 @@ function SearchResultButton({
       variant="ghost"
     >
       <span className="flex w-full min-w-0 gap-3">
-        <span className="group-hover/result:text-primary-700 dark:group-hover/result:text-primary-300 mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-gray-100 text-gray-600 transition-colors group-hover/result:bg-white dark:bg-gray-900 dark:text-gray-300 dark:group-hover/result:bg-gray-800">
+        <span className="group-hover/result:text-primary-700 dark:group-hover/result:text-primary-300 mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-gray-100 text-gray-600 group-hover/result:bg-white dark:bg-gray-900 dark:text-gray-300 dark:group-hover/result:bg-gray-800">
           <FileText aria-hidden="true" className="size-4" strokeWidth={1.7} />
         </span>
         <span className="min-w-0 flex-1">
@@ -304,11 +304,11 @@ function SearchResultButton({
             </span>
             <ArrowRight
               aria-hidden="true"
-              className="mt-1 size-4 shrink-0 text-gray-400 opacity-0 transition group-hover/result:translate-x-0.5 group-hover/result:opacity-100 dark:text-gray-500"
+              className="mt-1 size-4 shrink-0 text-gray-400 opacity-0 transition-[transform,opacity] duration-180 ease-out group-hover/result:translate-x-0.5 group-hover/result:opacity-100 dark:text-gray-500"
               strokeWidth={1.7}
             />
           </span>
-          <span className="mt-0.5 block text-xs leading-5 text-gray-500 dark:text-gray-400">
+          <span className="mt-0.5 block text-sm leading-5 text-gray-500 dark:text-gray-400">
             {document.date ? formatDate(document.date, 'en-US') : document.path}
           </span>
           {document.summary && (

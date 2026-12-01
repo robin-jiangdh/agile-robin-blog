@@ -36,6 +36,9 @@ export default function PostLayout({ content, authorDetails, next, prev, childre
         <div className="xl:divide-y xl:divide-gray-200 xl:dark:divide-gray-700">
           <header className="pt-6 xl:pb-6">
             <div className="space-y-1 text-center">
+              <div>
+                <PageTitle>{title}</PageTitle>
+              </div>
               <dl className="space-y-10">
                 <div>
                   <dt className="sr-only">Published</dt>
@@ -46,9 +49,6 @@ export default function PostLayout({ content, authorDetails, next, prev, childre
                   </dd>
                 </div>
               </dl>
-              <div>
-                <PageTitle>{title}</PageTitle>
-              </div>
             </div>
           </header>
           <div className="grid-rows-[auto_1fr] divide-y divide-gray-200 pb-8 lg:grid lg:grid-cols-4 lg:gap-x-6 lg:divide-y-0 dark:divide-gray-700">
@@ -56,16 +56,14 @@ export default function PostLayout({ content, authorDetails, next, prev, childre
               <div className="flex flex-wrap justify-center gap-4 sm:space-x-12 lg:block lg:space-y-8 lg:space-x-0">
                 {authorDetails.map((author) => (
                   <div className="space-y-0.5" key={author.name}>
-                    <p className="text-xs tracking-widest text-gray-400 uppercase dark:text-gray-500">
-                      Author
-                    </p>
+                    <p className="text-sm text-gray-600 dark:text-gray-400">Author</p>
                     <p className="text-base font-semibold text-gray-900 dark:text-gray-100">
                       {author.name}
                     </p>
                     {author.twitter && (
                       <Link
                         href={author.twitter}
-                        className="hover:text-primary-500 dark:hover:text-primary-400 text-xs text-gray-400 transition-colors dark:text-gray-500"
+                        className="hover:text-primary-500 dark:hover:text-primary-400 text-sm text-gray-600 dark:text-gray-400"
                       >
                         {author.twitter
                           .replace('https://twitter.com/', '@')
@@ -77,7 +75,9 @@ export default function PostLayout({ content, authorDetails, next, prev, childre
               </div>
             </div>
             <div className="divide-y divide-gray-200 lg:col-span-3 lg:row-span-2 lg:pb-0 dark:divide-gray-700">
-              <div className="prose dark:prose-invert max-w-none pt-10 pb-8">{children}</div>
+              <div className="prose dark:prose-invert mx-auto max-w-[65ch] pt-10 pb-8">
+                {children}
+              </div>
               {siteMetadata.comments && (
                 <div
                   className="pt-8 pb-8 text-center text-gray-700 dark:text-gray-300"
@@ -91,9 +91,7 @@ export default function PostLayout({ content, authorDetails, next, prev, childre
               <div className="text-sm leading-5 font-medium">
                 {tags && (
                   <div className="py-4 lg:py-8">
-                    <h2 className="text-xs tracking-widest text-gray-400 uppercase dark:text-gray-500">
-                      Tags
-                    </h2>
+                    <h2 className="text-sm text-gray-600 dark:text-gray-400">Tags</h2>
                     <div className="mt-3 flex flex-wrap gap-1.5">
                       {tags.map((tag) => (
                         <Tag key={tag} text={tag} />
@@ -106,12 +104,12 @@ export default function PostLayout({ content, authorDetails, next, prev, childre
                     {prev && prev.path && (
                       <Link
                         href={`/${prev.path}`}
-                        className="group hover:border-primary-200 dark:hover:border-primary-800 flex-1 rounded-lg border border-gray-200 p-3 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800/50"
+                        className="group flex-1 border-t border-gray-200 pt-3 dark:border-gray-700"
                       >
-                        <span className="text-xs tracking-widest text-gray-400 uppercase dark:text-gray-500">
+                        <span className="text-sm text-gray-600 dark:text-gray-400">
                           &larr; Previous
                         </span>
-                        <p className="group-hover:text-primary-500 dark:group-hover:text-primary-400 mt-1 line-clamp-2 text-sm text-gray-700 transition-colors dark:text-gray-300">
+                        <p className="group-hover:text-primary-500 dark:group-hover:text-primary-400 mt-1 line-clamp-2 text-sm text-gray-700 dark:text-gray-300">
                           {prev.title}
                         </p>
                       </Link>
@@ -119,12 +117,12 @@ export default function PostLayout({ content, authorDetails, next, prev, childre
                     {next && next.path && (
                       <Link
                         href={`/${next.path}`}
-                        className="group hover:border-primary-200 dark:hover:border-primary-800 flex-1 rounded-lg border border-gray-200 p-3 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800/50"
+                        className="group flex-1 border-t border-gray-200 pt-3 dark:border-gray-700"
                       >
-                        <span className="text-xs tracking-widest text-gray-400 uppercase dark:text-gray-500">
+                        <span className="text-sm text-gray-600 dark:text-gray-400">
                           Next &rarr;
                         </span>
-                        <p className="group-hover:text-primary-500 dark:group-hover:text-primary-400 mt-1 line-clamp-2 text-sm text-gray-700 transition-colors dark:text-gray-300">
+                        <p className="group-hover:text-primary-500 dark:group-hover:text-primary-400 mt-1 line-clamp-2 text-sm text-gray-700 dark:text-gray-300">
                           {next.title}
                         </p>
                       </Link>
@@ -135,10 +133,12 @@ export default function PostLayout({ content, authorDetails, next, prev, childre
               <div className="border-t border-gray-200 pt-4 lg:pt-6 dark:border-gray-700">
                 <Link
                   href={`/${basePath}`}
-                  className="group hover:text-primary-500 dark:hover:text-primary-400 inline-flex items-center gap-1 text-sm text-gray-500 transition-colors dark:text-gray-400"
+                  className="group hover:text-primary-500 dark:hover:text-primary-400 inline-flex items-center gap-1 text-sm text-gray-500 dark:text-gray-400"
                   aria-label="Back to posts"
                 >
-                  <span className="transition-transform group-hover:-translate-x-0.5">&larr;</span>
+                  <span className="transition-transform duration-180 ease-out group-hover:-translate-x-0.5">
+                    &larr;
+                  </span>
                   <span>Back to posts</span>
                 </Link>
               </div>
