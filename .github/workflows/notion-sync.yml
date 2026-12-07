@@ -1,13 +1,12 @@
 name: Sync Notion to Blog
 
-# Notion 「博客文章」数据库里 状态=已发布 的页面 -> 每小时同步成 data/blog/<slug>.mdx
+# Notion 「博客文章」数据库里 状态=已发布 的页面 -> 同步成 data/blog/<slug>.mdx
+# 2026-12-07 Robin 决定放弃 Notion 同步路线：每小时定时已停用，仅保留手动触发。
 # commit 后由现有部署（Vercel，后续可切 Cloudflare Pages）自动构建发布。
 # 需要仓库 Secret：NOTION_TOKEN（Notion Internal Integration 的 token）。
 # 没配 Secret 时脚本会跳过并以成功退出，不刷失败邮件。
 
 on:
-  schedule:
-    - cron: '23 * * * *'
   workflow_dispatch:
 
 permissions:
