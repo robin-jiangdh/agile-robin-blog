@@ -1,0 +1,247 @@
+---
+title: "【Dagu 宇宙 3/4】多个 Dagu DAG 共享组件的设计：从 base.yaml 到共享脚本库"
+date: '2026-12-15'
+tags: ["Dagu", "Workflow Orchestration", "DAG Reuse", "Custom Actions", "Sub-DAG", "Git Sync"]
+categories: ["Dagu 宇宙"]
+draft: false
+summary: "当 Dagu DAG 数量增长，复制粘贴会导致超时、重试、通知和业务脚本逐渐分叉。应按复用对象分别选择 base.yaml 默认配置、Custom Actions、Sub-DAG、Git Sync 共享文件或版本化 Actions，并保持接口、版本与发布过程可控。"
+authors:
+  - default
+---
+
+> 系列：Dagu 宇宙 3/4｜工程设计与落地摘要：当 DAG 数量增长，复制粘贴会让重试策略、通知逻辑和业务脚本逐渐分叉。Dagu 提供了多层复用机制：base.yaml 中的默认配置与 Custom Actions、Sub-DAG、Git Sync 分发的共享文件，以及带版本的 Dagu Actions。关键不是把所有东西塞进一个“万能模板”，而是按复用边界选择合适的抽象，并让接口、版本和发布过程可控。
+
+## 一、DAG 多起来之后，复制粘贴会变成运维问题
+
+在只有两三个 DAG 时，复制一段通知步骤、重试配置或数据处理脚本似乎很高效。但当工作流增长到几十个，问题就会出现：
+
+- 同一类 HTTP 请求在不同 DAG 中使用了不同的超时和重试参数；
+- 告警消息格式不一致，某些 DAG 失败时缺少关键上下文；
+- 公共脚本被复制多份，修复一个 bug 后容易漏掉其他副本；
+- 想统一升级一个组件，却不得不同时修改大量 DAG；
+- 共享逻辑没有明确版本，排查历史运行时很难回答“当时执行的是哪一版”。
+
+因此，共享组件设计的目标不只是减少 YAML 行数，而是建立稳定的复用边界：调用方只暴露必要参数，公共实现由一个明确的位置维护，变更可以审查、测试和回滚。
+
+## 二、先建立分层模型：不同复用需求，不同机制
+
+Dagu 当前的能力可以按复用粒度分成四层：
+
+| 复用层级 | 推荐机制 | 适用场景 |
+| --- | --- | --- |
+| 默认行为 | base.yaml 的 defaults、环境和公共配置 | 重试、超时、运行环境等跨 DAG 默认值 |
+| 单步能力 | Custom Actions | 将重复步骤封装成带输入校验的动作 |
+| 工作流能力 | Sub-DAG（[dag.run](http://dag.run) / dag.enqueue） | 把一段有独立输入输出的流程作为子工作流 |
+| 文件与包 | Git Sync 共享脚本、模板；Dagu Actions | 多个 DAG 需要共享代码，或跨仓库/团队复用并独立版本化 |
+
+这几层不是互相替代的关系。选择时要看复用对象究竟是“默认配置”“一个步骤”“一段流程”还是“独立的软件包”。
+
+## 三、base.yaml：把公共约定放在一个入口
+
+如果多个 DAG 都需要相同的重试、超时、日志或执行约定，优先考虑 base configuration。它适合承载组织级默认值，而不是业务流程本身。
+
+例如：
+
+```yaml
+# base.yaml（示意：只放适合全局继承的约定）
+defaults:
+  retry_policy:
+    limit: 2
+    interval_sec: 30
+  timeout_sec: 600
+```
+
+实际字段应以部署版本的配置文档和 schema 为准。全局配置一旦变化，影响面可能覆盖所有 DAG，因此建议把它当作平台配置管理：纳入 Git、评审、变更记录和分环境验证。
+
+一个重要原则是：**默认值应该提供安全基线，而不是隐藏业务差异。** 对支付、外部 API、批处理等不同负载，仍应允许 DAG 显式覆盖合理的超时和重试策略。
+
+## 四、Custom Actions：复用一个步骤，并把输入契约写清楚
+
+当多个 DAG 重复使用同一种动作，例如统一格式的通知、带固定 header 的 webhook，或一段标准化的 shell 命令，可以将它定义为 Custom Action。
+
+Dagu 文档支持在 DAG 文档或 base.yaml 中定义 `actions`。Custom Action 通过 `input_schema` 校验调用参数，再将模板展开为实际执行步骤。放在 base.yaml 中的动作可以成为多个 DAG 的共享约定。
+
+示意：
+
+```yaml
+# base.yaml
+actions:
+  notify.success:
+    description: Send a standard success notification
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message:
+          type: string
+    template:
+      run: |
+        ./scripts/notify.sh {{ json .input.message }}
+```
+
+DAG 中只保留调用意图：
+
+```yaml
+steps:
+  - id: notify
+    action: notify.success
+    with:
+      message: "daily pipeline completed"
+```
+
+这里最有价值的不是少写了几行 YAML，而是把接口固定下来：
+
+- 输入字段有明确类型和必填规则；
+- 调用方不需要知道底层脚本如何发送通知；
+- 修改实现时，可以尽量保持调用契约不变；
+- 不接受未声明字段，避免参数拼写错误悄悄进入运行环境。
+
+注意，Custom Action 是在 DAG 加载阶段展开的轻量封装，不等于一个拥有独立发布生命周期的插件包。若需要跨仓库分发、独立版本和完整依赖边界，应考虑 Dagu Actions 或第三方 Action。
+
+## 五、Sub-DAG：复用一段有业务边界的流程
+
+如果要复用的不是一个步骤，而是“下载文件 → 校验 → 转换 → 归档”这样的完整流程，就不应该把所有步骤压缩成一个巨大的 Custom Action。
+
+此时可以把它设计为独立 DAG，通过 `dag.run` 或 `dag.enqueue` 调用：
+
+```yaml
+steps:
+  - id: validate_and_transform
+    action: dag.run
+    with:
+      dag: shared/validate-and-transform
+      params:
+        source: "s3://example/input.csv"
+        mode: "daily"
+```
+
+两种调用方式需要明确区分：
+
+- `dag.run`：父 DAG 等待子 DAG 完成，适合后续步骤依赖子流程结果的情况；
+- `dag.enqueue`：将子 DAG 排入队列后父 DAG 可以继续，适合异步触发、无需立即消费结果的工作。
+
+子 DAG 应当有自己的参数契约、输出约定、日志和失败语义。当前官方文档明确：[dag.run](http://dag.run) 子 run 有独立的 run ID、状态、日志和工作目录；dag.enqueue 则创建独立的顶层 queued run，父 DAG 不等待其结果。参数通过 with.params 显式传递。若子 DAG 被分发到 Worker，它获得自身 env、参数以及通过 pass_env 指定的环境值；pass_env 不传递 Secrets，且不支持 dag.enqueue。子 DAG 需要使用的 Secrets 应在子 DAG 自己的 secrets 中声明；工作目录、tools 和 base handler 等也不能假设会自动继承。
+
+## 六、共享脚本库：让代码复用和 DAG 定义分离
+
+当复用对象是 Python、Shell 或其他脚本时，建议把脚本放在独立目录，而不是复制到每个 DAG 文件旁边。
+
+例如：
+
+```txt
+automation/
+  dagu/
+    logistics/
+      daily-report.yaml
+      reconcile.yaml
+    shared/
+      scripts/
+        notify.sh
+        validate_csv.py
+      templates/
+        report.html
+```
+
+Dagu Git Sync 支持同步 DAG 定义及其 supporting files；配置 `git_sync.path` 可以限定仓库中的同步子目录。文档示例也展示了 scripts、templates 等文件随仓库同步到相应存储目录。
+
+这带来几个工程要求：
+
+1. **目录约定稳定**：共享脚本路径应有清晰命名空间，避免不同团队出现同名文件。
+2. **依赖显式化**：脚本需要的 Python 包、系统命令和环境变量必须明确，不能依赖某台 Worker 上偶然存在的环境。
+3. **兼容性可控**：修改公共脚本前，先确认所有调用方；破坏性修改要采用新入口或版本化目录。
+4. **分发一致**：Worker 执行所需的文件必须能在目标节点获得；不能只在 Coordinator 本机验证成功。
+
+补充：Git Sync 将 supporting files 拉取到 Dagu Host 的存储目录；分布式执行时，需要在对应 Step 的 dependencies 中声明需要传给 Worker 的文件或目录，由 Dagu 发送文件快照。仅完成 Git Sync 不等于远端 Worker 已经拥有这些文件；目标 Worker 还必须具备脚本所需的运行时，例如 Python。5. **凭据不进仓**：共享库只保存代码和模板，密钥由受控 Secret 或运行环境注入。
+
+## 七、何时应该升级为独立 Dagu Action
+
+如果一个组件已经有稳定接口、独立依赖、明确维护者，并且需要在多个仓库甚至多个团队间共享，那么可以考虑打包成 Dagu Action。
+
+官方 Dagu Actions 使用类似 `python-script@v1` 的版本引用；第三方 Action 也可以通过仓库和版本引用。生产环境应固定版本标签或 commit SHA，而不是长期追随浮动分支。
+
+选择可以简单归纳为：
+
+- 只想统一默认参数：base.yaml；
+- 复用一个标准步骤：Custom Action；
+- 复用完整业务流程：Sub-DAG；
+- 复用代码文件：Git Sync 共享脚本；
+- 需要独立分发和版本治理：Dagu Action。
+
+不要为了“架构整洁”过早把十几行脚本包装成独立 Action。抽象本身也有维护成本：接口兼容、版本发布、依赖升级和故障定位都需要有人负责。
+
+## 八、落地建议：先做小型共享组件目录，再逐步演进
+
+对于一个由多个业务域组成的工作流仓库，可以从下面的结构开始：
+
+```txt
+automation/dagu/
+  base.yaml
+  shared/
+    scripts/
+    templates/
+  logistics/
+  platform/
+  analytics/
+```
+
+建议按以下顺序推进：
+
+1. 盘点重复逻辑，按配置、步骤、流程、文件分类；
+2. 先抽取稳定且重复率高的部分，不要一次性重构所有 DAG；
+3. 为 Custom Actions 和 Sub-DAG 定义输入、输出及失败契约；
+4. 给共享脚本增加最小化测试和版本记录；
+5. 在测试环境验证 Git Sync、Worker 文件可见性和权限；
+6. 先选少量 DAG 试点，再逐步迁移；
+7. 每次公共组件升级都记录影响范围、兼容性和回滚方式。
+
+最终应达到的状态是：业务 DAG 表达业务流程，共享组件表达平台能力，Git 记录唯一可审查的变更来源，运行记录能够追溯到明确的定义版本。
+
+## 结语：复用的核心是边界，而不是模板数量
+
+Dagu 的复用能力并不只有一种“模板”。base.yaml 负责公共默认值，Custom Actions 负责标准化单步能力，Sub-DAG 负责组合完整流程，Git Sync 负责分发共享文件，Dagu Actions 则适合独立版本化的软件包。
+
+真正可靠的共享组件体系，应该让每一层都有清晰职责：调用方知道自己依赖什么，维护者知道修改会影响谁，运行环境知道应该执行哪个版本。
+
+这也是工作流平台从“能跑 DAG”走向“能规模化维护 DAG”的关键一步。
+
+---
+
+## 官方文档复核补充（2026-12-12）
+
+本轮以 Dagu 官方文档和公开 Release 复核了关键机制：
+
+- **版本基线**：公开 Releases 页面显示当前参照版本为 v2.28.1（2026-11-30）。实际部署版本尚未确认，因此仍需在目标环境验证。
+- **Base Configuration / Step Defaults**：base.yaml 可承载 DAG 级默认配置；defaults 可配置 retry_policy、timeout_sec、continue_on、repeat_policy、env、preconditions 等 Step 默认项，并按 global base.yaml → workspace base.yaml → DAG 的层级合并。本文示例字段与当前文档一致。
+- **Custom Actions**：当前语义是加载 DAG 时将带 input_schema 的 typed action 展开为普通 Step；可定义在 DAG 或 base.yaml。它不是独立发布的 Action Package；同名冲突会导致加载失败。
+- **Sub-DAG**：[dag.run](http://dag.run) 等待子 run 并返回结果；dag.enqueue 建立独立顶层 queued run，父流程不等待。子 run 有独立工作目录；远端 Worker 只接收自身 env、参数和显式 pass_env，pass_env 不传 Secrets，也不支持 dag.enqueue。
+- **Git Sync supporting files**：普通跟踪文件可随 Git Sync 拉到 Dagu Host；分布式执行要通过 Step 的 dependencies 将所需文件快照传给 Worker。仅同步仓库不代表 Worker 自动拥有所有文件。
+- **Dagu Action Packages**：官方与第三方 Action Package 都作为 child run 执行；它们不是安全 Sandbox，具有运行 Host 上普通 run 的文件系统、网络和环境访问能力。生产调用应固定版本 Tag 或 commit SHA。
+
+**仍未完成的自检**：未获得 Robin 当前部署版本，也没有可访问的真实 DAG 仓库和 Coordinator / Worker 环境。本轮不能验证实际路径、权限、运行记录、失败行为或回滚。因此保留 Drafting，不提交 Review。
+
+参考：
+
+- [Dagu v2.28.1 Releases](https://github.com/dagucloud/dagu/releases)
+- [Base Configuration](https://docs.dagu.sh/server-admin/base-config)
+- [Step Defaults](https://docs.dagu.sh/writing-workflows/step-defaults)
+- [Custom Actions](https://docs.dagu.sh/dagu-actions/custom)
+- [Sub-DAGs](https://docs.dagu.sh/writing-workflows/sub-dags)
+- [Git Sync](https://docs.dagu.sh/server-admin/git-sync)
+- [Action Package Execution](https://docs.dagu.sh/dagu-actions/execution-model)
+
+## 参考资料
+
+- Dagu v2.28.1 Releases：[https://github.com/dagucloud/dagu/releases](https://github.com/dagucloud/dagu/releases)
+- Dagu Custom Actions：[https://docs.dagu.sh/dagu-actions/custom](https://docs.dagu.sh/dagu-actions/custom)
+- Dagu Official Actions：[https://docs.dagu.sh/dagu-actions/official](https://docs.dagu.sh/dagu-actions/official)
+- Dagu Action Package Execution：[https://docs.dagu.sh/dagu-actions/execution-model](https://docs.dagu.sh/dagu-actions/execution-model)
+- Dagu Step Defaults：[https://docs.dagu.sh/writing-workflows/step-defaults](https://docs.dagu.sh/writing-workflows/step-defaults)
+- Sub-DAGs：[https://docs.dagu.sh/writing-workflows/sub-dags](https://docs.dagu.sh/writing-workflows/sub-dags)
+- Git Sync：[https://docs.dagu.sh/server-admin/git-sync](https://docs.dagu.sh/server-admin/git-sync)
+- Base Configuration：[https://docs.dagu.sh/server-admin/base-config](https://docs.dagu.sh/server-admin/base-config)
+- Workflow Basics：[https://docs.dagu.sh/writing-workflows/basics](https://docs.dagu.sh/writing-workflows/basics)
+
+**研究边界（2026-12-12）**：本轮已按当前 Dagu 官方文档复核，并以公开 Release v2.28.1（2026-11-30）作为版本参照；Robin 实际部署版本未确认，因此本文仍不能宣称已在目标环境验证。示例用于说明复用模式，正式发布前需要在目标部署版本运行 dagu validate 和真实 DAG 测试，并验证 Coordinator / Worker 文件依赖与权限。
+
+---
