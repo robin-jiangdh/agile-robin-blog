@@ -1,0 +1,262 @@
+---
+title: "【Dagu 宇宙 4/4】Dagu 能替代 Drone 吗？从 CI 触发、执行隔离到结果回传的三座桥"
+date: '2026-12-15'
+tags: ["Dagu", "Drone CI", "CI/CD", "Webhook", "Artifact Promotion", "Deployment Orchestration"]
+categories: ["Dagu 宇宙"]
+draft: false
+summary: "Dagu 已具备 Webhook 触发、Docker step、Actions 和 Run Status API 等能力，可承接部分自动化执行与部署编排；但能运行构建命令不等于完整替代 CI 平台。更合理的分析方式是拆分事件桥、制品桥和状态桥，判断哪些 CI/CD 工作流可以迁移，哪些能力应继续留在 SCM / CI 系统。"
+authors:
+  - default
+---
+
+## 一、先给结论：不要把 CI 执行和工作流编排混成一个问题
+
+Drone 和 Dagu 都能运行自动化任务，但它们的设计重心并不相同。
+
+Drone 的典型入口是代码仓库事件：Push、Pull Request、Tag 等事件由 SCM 发送 Webhook，Drone 根据 branch、event、ref 等条件决定是否运行 Pipeline。它强调围绕一次代码变更执行 Build、Test、Package 等 CI 步骤；官方介绍也强调 Pipeline step 的容器化执行、Service 容器和插件生态。
+
+Dagu 的重心则是 DAG 编排：把命令、容器、SSH、HTTP、SQL、人工审批和子工作流组织成可追踪的执行图。它可以被 Webhook 触发，也能通过 API 启动和查询 DAG Run；同时支持 Docker step 与版本化 Action 包。
+
+因此，我更建议把问题改写成：
+
+**哪些 CI/CD 工作流可以迁移到 Dagu，哪些能力应该继续留在 Drone 或 SCM 自带的 CI 中？**
+
+一个可行的分工是：
+
+- Drone / GitHub Actions / GitLab CI：负责代码事件接入、PR 检查、编译测试、镜像构建和制品发布。
+- Dagu：负责部署编排、数据库迁移、跨环境发布、发布后巡检、回滚、定时运维和跨系统自动化。
+- Airflow：继续承担数据平台的 DAG 控制面，不因为引入 Dagu 就把数据调度职责混在 CI/CD 中。
+
+这不是折中，而是让每个系统承担自己最擅长的控制面职责。
+
+## 二、能力映射：看起来相似，不代表语义相同
+
+| 能力 | Drone | Dagu | 迁移判断 |
+| --- | --- | --- | --- |
+| SCM 事件入口 | 原生围绕 SCM Webhook 触发 | 每个 DAG 可配置 Webhook，也可由外部系统调用 | 可迁移，但要补事件过滤和身份治理 |
+| Branch / PR / Tag 条件 | Pipeline trigger 提供 branch、event、ref、status 等条件 | Webhook 可按 sender/event 配置；更细的 branch/ref 规则需要在 DAG 或外部入口处理 | 不应假设完全等价 |
+| 容器化执行 | Pipeline step 在隔离容器中执行 | 支持 DAG 级共享容器、Step 级独立容器及 [docker.run](http://docker.run) | 可覆盖常见容器任务，隔离边界需实测 |
+| 任务编排 | Pipeline steps、depends、conditions | DAG、依赖、重试、队列、Sub-DAG、人工审批 | Dagu 在跨步骤和跨系统编排上更自然 |
+| 可复用步骤 | Plugin / 自定义扩展 | Custom Actions、版本化 Dagu Actions | 抽象模型不同，需要重构而非机械转换 |
+| Run Status | Pipeline 状态与 SCM 集成 | Run ID、Status API、SSE、运行历史 | 需要建立状态回传桥 |
+| 制品 | 依赖 CI 工作区、插件和外部存储约定 | 可使用外部 Registry / Object Storage，并由 DAG 传递制品标识 | 建议用不可变制品作为边界 |
+
+关键判断：Dagu 的 Docker step 可以解决“在哪里执行命令”，但不能自动提供 Drone 的所有 SCM 语义、PR 状态回写、缓存策略、制品保留和 Runner 治理。替换前必须逐项核验。
+
+## 三、第一座桥：把 SCM 事件可靠地送进 Dagu
+
+Dagu Webhook 的基本调用方式是：
+
+```bash
+curl -X POST "$DAGU_URL/api/v1/webhooks/deploy" \
+  -H "Authorization: Bearer $DAGU_WEBHOOK_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "payload": {
+      "repository": "org/service",
+      "ref": "refs/heads/main",
+      "commit": "abc123"
+    }
+  }'
+```
+
+触发接口返回 DAG 名称和 dagRunId。DAG 可以通过 WEBHOOK_PAYLOAD 读取传入的 JSON；较大的 Payload 还可以通过 WEBHOOK_PAYLOAD_FILE 读取。
+
+这里有三个需要特别注意的边界。
+
+### 1. Webhook 事件过滤不等于 Drone 的完整 Trigger 语义
+
+Drone 的 Trigger 可以按 branch、event、ref、repository、status、target 等条件组合过滤。
+
+Dagu 的 Webhook 配置可以约束发送方和事件类型，但不能直接假定它与 Drone 的所有 branch、PR action、status 条件一一对应。迁移时应在 Dagu DAG 的入口步骤校验 branch、tag、commit 和事件类型，或者保留一个轻量的 SCM/CI 入口负责过滤后再调用 Dagu。
+
+对于生产发布，建议采用明确的白名单策略：只有受信任的分支、受信任的仓库和受信任的事件才能进入部署 DAG。
+
+### 2. 认证不只是“有一个 Token”
+
+Dagu Webhook 默认使用 Token 认证，也支持 HMAC 签名。调用方可以选择 Runtime Profile，但只有管理员预先加入 allowlist 的 Profile 才允许被选择。
+
+Webhook 凭据实际上拥有其 allowlist 中 Profile 的调用权限，因此应当：
+
+- 每个上游系统或环境使用独立 Token；
+- 只开放必要的 Runtime Profile；
+- 对公开入口启用发送方校验与 HMAC；
+- 将 Token 和 HMAC Secret 放入 Secret Manager 或受控环境变量；
+- 定期轮换凭据，并保留调用审计。
+
+不要把一个可触发 production Profile 的 Token 同时交给开发环境、个人脚本和外部服务。
+
+### 3. Payload 必须当作不可信输入
+
+Webhook Payload 来自外部系统。即使请求经过签名，Payload 中的 branch、commit、PR 标题、用户输入等字段也不应直接拼进 Shell 命令。
+
+正确做法是先解析 JSON，再做字段白名单、类型和格式校验；执行命令时通过环境变量或参数传递，避免将外部字符串拼成可执行 Shell 片段。
+
+## 四、第二座桥：用不可变制品连接 Build 与 Deploy
+
+CI/CD 最容易被低估的问题，是构建环境与部署环境之间的交接。
+
+不建议依赖“CI 工作区里的某个文件刚好还在”。也不建议让 Dagu Worker 去读取某台 Drone Runner 的临时目录。
+
+更稳妥的做法是建立不可变制品契约：
+
+1. CI 根据 commit SHA 构建镜像；
+2. 完成测试和安全扫描后，将镜像推送到 Registry；
+3. 记录镜像 digest，而不只记录可变 Tag；
+4. 将 commit SHA、镜像 digest、版本、目标环境作为参数传给 Dagu；
+5. Dagu 只部署指定 digest，并在 Run History 中记录这些参数。
+
+例如，Dagu 收到的参数可以是：
+
+```json
+{
+  "commit": "abc123",
+  "image": "registry.example.com/service@sha256:...",
+  "environment": "staging"
+}
+```
+
+这样 Build 和 Deploy 不需要共享本地文件系统，也不会因为同一个 latest Tag 被覆盖而部署到不同镜像。
+
+如果希望把 Build 和 Test 也迁移到 Dagu，Dagu 支持 Step 级 Docker Container：每个 Step 可以创建新的容器并在完成后移除；DAG 级 Container 则可以让多个 Step 共用一个容器和文件系统。两种模式的生命周期不同，不能混用概念。
+
+**一个重要安全提醒：** Dagu 的 Docker step 需要访问 Docker-compatible daemon。若把 Docker Socket 暴露给 Dagu，工作流对宿主机容器运行时的控制能力会显著增加。必须单独评估 Worker 隔离、Socket 权限、镜像来源、挂载目录和运行身份。
+
+## 五、第三座桥：把 Dagu 的执行结果送回 CI / SCM
+
+Webhook 触发成功只表示 Dagu 接受了启动请求，不表示部署已经成功。
+
+因此，CI 与 Dagu 之间需要明确的状态协议：
+
+1. CI 调用 Dagu Webhook；
+2. 保存返回的 dagRunId；
+3. 通过 Dagu Run Status API 查询该次执行；
+4. 根据 succeeded / failed 等终态，将结果映射回 SCM Commit Status、PR Check 或发布记录；
+5. 保留 Dagu Run URL、日志和失败步骤，供开发者排障。
+
+查询指定 Run 的接口形式：
+
+```txt
+GET /api/v1/dag-runs/{dagName}/{dagRunId}
+```
+
+返回数据包含 status、statusLabel、startedAt、finishedAt 和各 Step 的状态。Dagu 也提供 SSE 等运行状态观察方式。
+
+可以把 CI 侧的逻辑抽象成：
+
+```txt
+trigger Dagu
+  -> persist dagRunId
+  -> poll status / subscribe to events
+  -> map terminal status to SCM check
+  -> publish run URL and failure summary
+```
+
+不要把“Webhook HTTP 200”直接映射成“部署成功”。如果 CI 在等待过程中超时，也不能默认 Dagu 已经失败；必须继续用 dagRunId 查询真实状态，避免重复触发部署。
+
+此外，建议将 SCM Delivery ID 或 commit SHA 纳入幂等键设计，处理上游 Webhook 重试、网络超时和重复投递。具体去重实现需要结合当前 Dagu 版本的 Run ID 约束和上游 SCM 的投递语义进行验证。
+
+## 六、Actions 能解决复用，但不能替代安全隔离
+
+Dagu 的官方 Actions 可以用 `action: name@version` 引用，例如 `python-script@v1`、`dbt@v1` 和 `github-cli@v1`。生产环境应固定版本 Tag，要求更强可复现性时固定 commit SHA。
+
+但需要区分两件事：
+
+- Action Package 提供的是可复用、可版本化的工作流组件；
+- 它不是安全 Sandbox。
+
+当前 Action Package Execution 文档说明，Action Package 作为 child run 执行，拥有与运行它的 Host 上其他 run 相同的文件系统、网络和环境访问能力；它不是 Sandbox。对外部 Action 只使用可信仓库，并固定 version tag 或 commit SHA。Secret 暴露范围应按工作流自身的 secrets 配置单独核验，不把“可复用包”视为安全隔离。
+
+对于来自外部贡献者的代码、PR 构建和不可信脚本，仍然需要独立 Runner、受限容器、最小权限和网络策略。
+
+## 七、什么时候可以真正替代 Drone？
+
+建议用下面的决策表，而不是用“能不能跑 Shell 命令”做判断。
+
+| 场景 | 建议 |
+| --- | --- |
+| 定时任务、发布后巡检、数据库迁移、跨系统部署 | 优先使用 Dagu |
+| 简单的 Push → Build → Test → Deploy，且只需要常规容器执行 | 可以评估完整迁移 |
+| 强依赖 PR Check、复杂事件过滤、矩阵构建和 SCM 原生集成 | 保留 Drone 或 SCM 原生 CI |
+| 依赖复杂缓存、制品生命周期、Service 容器和专用 Runner 池 | 先保留现有 CI，逐项验证 Dagu 能力 |
+| 跨环境发布、审批、回滚和长时间运维工作流 | Dagu 更适合作为编排层 |
+
+我的建议是：先迁移 Drone 中的 Deploy / Release / Operations 工作流，不要第一步就迁移所有 Build / Test Pipeline。
+
+## 八、吃狗粮验证：用一个真实发布链路做替换实验
+
+在现有平台中，可以选择一个非核心服务或测试环境的发布任务做试点。至少验证以下项目：
+
+### 事件与身份
+
+- [ ] Push、Tag、Pull Request 等事件是否按预期触发
+- [ ] 非目标分支、非目标仓库和重复投递是否被正确拒绝或去重
+- [ ] Webhook Token、HMAC、Profile allowlist 和轮换流程是否可用
+
+### 执行与隔离
+
+- [ ] 每个 Step 的 Container 是否符合预期生命周期
+- [ ] Docker Socket、Volume、Network 和运行身份是否满足最小权限
+- [ ] Worker 故障、网络中断和重试时是否产生重复副作用
+- [ ] Action 是否固定到可信版本，第三方代码是否经过审查
+
+### 制品与状态
+
+- [ ] 是否始终部署相同的镜像 digest
+- [ ] Run ID 是否能关联 commit、制品和目标环境
+- [ ] CI 能否正确等待 Dagu 终态并回写 SCM 状态
+- [ ] 超时、取消、失败和回滚是否有明确语义
+
+### 运维成本
+
+- [ ] 日志、指标、运行历史和告警是否能统一定位
+- [ ] Worker 扩缩容后是否仍能访问所需镜像、脚本和 Secrets
+- [ ] 运行时长、资源消耗和排障时间是否优于现有方案
+
+建议至少经过两到三个完整发布周期，再决定是否扩大迁移范围。不要仅凭一次成功运行就宣布替换完成。
+
+## 结语：替换的是职责，不是产品名字
+
+Dagu 可以运行容器、响应 Webhook、组织 DAG、复用 Actions，并通过 API 暴露执行状态。这些能力使它能够承接不少 CI/CD 工作流，尤其是部署、发布和运维自动化。
+
+但 Drone 的价值不仅是执行命令，还包括 SCM 事件模型、Pipeline 条件、隔离执行环境和 CI 状态反馈。真正迁移时，需要用事件桥、制品桥和状态桥把这些职责逐一接起来。
+
+**我的最终建议：让 CI 负责“代码是否可以交付”，让 Dagu 负责“交付之后如何可靠地执行”。** 当一个团队的 CI 需求足够简单、Dagu 的能力经过验证后，再逐步合并两者；否则混合架构往往比强行替换更可靠。
+
+---
+
+## 官方文档复核补充（2026-12-12）
+
+本轮按 Dagu 当前官方文档复核了集成边界：
+
+- **版本基线**：公开 Releases 页面当前显示 v2.28.1（2026-11-30）。实际部署版本未知，本文不能替代目标环境测试。
+- **Webhook 身份与授权**：当前支持 Token、Token + HMAC、HMAC-only；Token + HMAC 可先 Observe 再 Strict。Runtime Profile 由管理员设置 allowlist。主 Webhook 凭据可运行 allowlist 中的所有 Profile，包括受保护 Profile 及其 Secrets；若要将调用方限制到单一 Profile，应考虑 profile token。启用 HMAC 且请求选择 Profile 时，签名还必须覆盖 Profile 名称与原始请求体。
+- **Webhook 结果语义**：200 表示 Run 已排队，不表示成功；409 可能表示 dagRunId 已存在或服务型 DAG 已有活动 Run。调用方必须保存 dagRunId，并查询 REST API 的真实终态，不能把 HTTP 200 映射成部署成功。
+- **Run Status API**：当前文档提供 /dag-runs/\{name\}/\{dagRunId\} 查询单次执行，返回 status / statusLabel 和 Step 状态。超时后应继续查询原 Run，不应无条件重复触发。
+- **Docker Step**：[docker.run](http://docker.run) 是单个 Step 的容器执行动作，容器退出码决定 Step 结果；未设置 auto_remove: true 时，停止的容器会留在 Docker Host。不能把“使用 Docker Step”直接等同于完整的 Runner 隔离。
+- **Action Package**：作为 child run 执行，不是 Sandbox；具有运行 Host 上普通 Run 的文件系统、网络和环境访问能力。对外部 Action 固定版本或 commit SHA。
+- **未验证项**：SCM 实际投递字段、CI 状态回写、幂等去重、镜像 digest 交接、Docker Socket / Volume / Network 权限、故障恢复与回滚，仍需要目标环境试点。
+
+参考：
+
+- [Dagu v2.28.1 Releases](https://github.com/dagucloud/dagu/releases)
+- [Dagu Webhooks](https://docs.dagu.sh/server-admin/authentication/webhooks)
+- [Dagu REST API](https://docs.dagu.sh/web-ui/api)
+- [Dagu Docker Steps](https://docs.dagu.sh/step-types/docker)
+- [Dagu Action Package Execution](https://docs.dagu.sh/dagu-actions/execution-model)
+
+## 参考资料
+
+- Dagu v2.28.1 Releases：[https://github.com/dagucloud/dagu/releases](https://github.com/dagucloud/dagu/releases)
+- Dagu Webhooks：[https://docs.dagu.sh/server-admin/authentication/webhooks](https://docs.dagu.sh/server-admin/authentication/webhooks)
+- Dagu Docker Steps：[https://docs.dagu.sh/step-types/docker](https://docs.dagu.sh/step-types/docker)
+- Dagu REST API：[https://docs.dagu.sh/web-ui/api](https://docs.dagu.sh/web-ui/api)
+- Dagu Official Actions：[https://docs.dagu.sh/dagu-actions/official](https://docs.dagu.sh/dagu-actions/official)
+- Dagu Action Package Execution：[https://docs.dagu.sh/dagu-actions/execution-model](https://docs.dagu.sh/dagu-actions/execution-model)
+- Dagu Multi-Environment Deployments：[https://docs.dagu.sh/server-admin/deployment/multi-environment](https://docs.dagu.sh/server-admin/deployment/multi-environment)
+- Drone Pipeline Triggers：[https://docs.drone.io/pipeline/triggers/](https://docs.drone.io/pipeline/triggers/)
+- Drone 官方能力介绍：[https://www.drone.io/](https://www.drone.io/)
+
+**研究边界（2026-11-24）**：本文依据当前可访问的 Dagu 与 Drone 官方文档归纳能力边界。CI 状态回写、重复事件去重、具体 Runner 隔离策略和制品协议属于集成设计，需要在实际部署版本中验证；本文不声称 Dagu 与 Drone 存在完整的一对一功能等价关系。
+
+---
