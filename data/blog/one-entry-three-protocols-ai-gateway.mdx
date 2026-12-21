@@ -1,0 +1,44 @@
+---
+title: "一个入口通吃三种协议：把 AI 客户端收敛到一个域名"
+date: '2026-12-21'
+tags: ["AI", "Cloudflare", "API"]
+categories: ["工程实践"]
+draft: false
+summary: "三个 provider、三种协议收敛到 ai.robinjiang.com/v1 一个入口：网关选 provider，Worker 翻译 chat 与 responses，models 聚合 73 个。"
+authors:
+  - default
+---
+
+我手上有三个 AI provider 中转，模型、key、协议各不相同。客户端一多，每个都要单独填 base_url 和 key，换模型就得改配置。目标很直接：所有客户端只填一个入口 `https://ai.robinjiang.com/v1`，选哪个 provider、哪个模型，由模型名决定。
+
+## 网关解决一半，协议是另一半
+
+第一层用 Cloudflare AI Gateway：建一个专用 gateway，绑定自定义域名，三个 provider 作为 custom provider 挂上去。先定好两个开关：`byok_only` 打开，只用自己存的 provider key，不走平台统一计费；`multiprovider` 关掉，只走自挂的三个 provider，防止请求漂到平台目录。provider key 存在网关的 Secrets Store，请求时由网关注入，客户端只带一个 gateway token。
+
+但网关只解决「选哪个 provider」，不解决协议。客户端分三类：Codex 只说 Responses API，普通 chat 客户端只说 chat/completions，还有 Anthropic 结构的 messages。上游原生协议同样不统一：一个 provider 原生 chat，另两个原生 responses（其中一个甚至停用了 chat 接口）。网关的 compat 统一端点只有 chat，通用 /v1/responses 又只认平台目录里的 provider，自挂的不在目录里，直接 404。
+
+## 翻译层：一个只接 /v1/\* 的 Worker
+
+解法是在网关前加一个 Worker，只接 `ai.robinjiang.com/v1/*` 四个端点：chat/completions、responses、models、messages。模型名写成 `custom-{slug}/{model}`，前缀决定路由到哪个 provider。
+
+Worker 只做三件事。第一，协议翻译：入站协议与上游原生协议不一致时，把请求体翻过去、响应翻回来，涵盖 SSE 流式事件和 function call 的参数增量；同协议则原样透传，不多动一字节。第二，模型聚合：/v1/models 并行查询三个 provider，合并成带前缀的列表，查不到的进失败清单——实测一次返回 73 个模型（21/26/26），客户端拉列表直接选。第三，转发后端时打网关默认域名，不回打自身域名，避免同 zone fetch 环路。
+
+Worker 本身不存任何密钥：客户端的 gateway token 透传，provider key 仍由网关注入。翻译层即便被攻破也拿不到 provider key，这是把这一层做薄的原因。
+
+## 共存与回滚
+
+域名已绑了网关自定义域，Worker 路由能否共存，文档没有明文。实测：给 /v1/\* 加一条 Worker route 后，/v1/\* 进 Worker，/custom-\{slug\}/\* 仍进网关，各归其位。回滚只需删掉这条 route，域名即恢复纯网关。敢上线的前提，是回滚动作只有一个、且可逆。
+
+## 三个坑
+
+一、key 存进去了不等于注入了。第一次经自动化通道把 provider key 存进 Secrets Store，请求却一直 401——存进去的不是真 key，最后在 dashboard 重填才注入成功。教训：存 key 的通道要验证「注入后能用」，而不是「存的时候没报错」；secret 命名和 provider slug 对不上，也会静默不注入。
+
+二、聚合接口会挂。/v1/models 第一次实测直接超时——某个 provider 慢，整份列表陪葬。给每个 provider 加上 15 秒超时、失败进清单后才稳定。聚合型接口的默认假设应该是「部分失败」。
+
+三、翻译层救不了上游的客户端限制。两个 provider 的生成接口只放行官方编程客户端，脚本和经网关转发的请求均返回 403。我不伪装 header 绕过——那是和上游规则对着干。收敛入口解决的是配置问题，上游放不放行是另一回事，混为一谈只会把系统做脏。另一个 provider 则是并发上限，路由通但回不了 ok，同样如实标注。
+
+## 现在的形态
+
+客户端统一填一个 base_url 和一个 token，按模型名选 provider。Codex 走 /v1/responses，chat 客户端走 /v1/chat/completions，异协议模型由 Worker 翻译。已知缺口也明确列出：messages 流式未做，reasoning、图片、structured output 字段映射未覆盖，翻译路径的未知字段会丢——这些是「还没做」，不是「假装支持」。
+
+收敛的价值不在少填几行配置，而在以后加 provider、换 key、看日志都只在一个地方发生。入口只有一个，问题就只有一个地方可查。
