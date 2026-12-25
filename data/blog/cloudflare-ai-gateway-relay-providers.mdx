@@ -1,0 +1,82 @@
+---
+title: "把 omniai 和 hollow 挂进 Cloudflare AI Gateway：两家中转站接入复盘"
+date: '2026-12-25'
+tags: ["Cloudflare", "AI Gateway", "Home Lab", "API"]
+categories: ["工程复盘"]
+draft: true
+summary: "记录把 omniai 与 hollow 接入 Cloudflare AI Gateway 的过程：三处同步、Secrets Store 命名、模型分组、初期权重和余额展示。"
+authors:
+  - default
+---
+
+## 一、背景：为什么要把中转站挂进网关
+
+这次接入的对象是两家 AI 中转站：omniai 和 hollow。目标不是把请求改成统一计费，而是让它们成为 Cloudflare AI Gateway 里的自挂上游。
+
+网关目前自挂八家 provider，模式是 `byok_only`。因此请求只走自挂 provider，不走 Cloudflare 的统一计费路径。这样做的价值在于保留自有上游的选择、故障切换和路由控制，同时把客户端入口收敛到一个地方。
+
+## 二、挂一家要动哪三处
+
+新增 provider 不是只填一个地址，至少要同步三处：
+
+1. 在 AI Gateway 里注册 custom provider。
+2. 在统一入口 Worker 里增加路由和白名单。
+3. 在 D1 模型目录里登记 provider 与模型关系。
+
+三处少一处，结果都可能是“看起来接上了，实际请求不通”。custom provider 负责网关侧的定义，Worker 决定请求是否能进入，D1 则提供模型目录和后续选择所需的数据。
+
+provider key 通过 API 填入 Secrets Store，不在 dashboard 里手填。这样配置动作可重复，也避免把敏感值散落在手工操作记录里。
+
+## 三、最容易踩的命名坑
+
+Secrets Store 的 secret 命名必须和 Worker 读取的约定完全一致，期望格式是：
+
+`robin-ai_{provider}_default`
+
+这里的 `{provider}` 替换成实际 provider 名称。一个容易误判的情况是带 `custom-` 前缀的名字：这种名字不会被注入。即使在 Secrets Store 里填了，调用时仍然会得到 401。
+
+所以排查 401 时，不能只看“secret 是否存在”，还要核对命名是否符合注入约定。先修正名称，再判断上游地址或权限问题，排查路径会短很多。
+
+## 四、为什么做模型组
+
+这次没有让客户端逐个绑定具体 provider，而是建立三个模型组：
+
+- `group/gpt-ada`：GPT 家族。
+- `group/claude-fabel-5.6`：Claude 家族。
+- `group/deepseek`：其余模型。
+
+客户端只请求组名，网关按健康状态在组内选路。遇到超时、429 或 5xx 时，在同一组内换一家；上一次请求成功的渠道会保持粘性，TTL 是 24 小时，只有当前渠道不可用时才切换。
+
+这套分组把“模型家族”和“具体上游”分开了。客户端不用感知每家中转站的细节，网关也能在组内处理暂时性故障。
+
+## 五、用统一问题测算初期权重
+
+没有使用 cron 探活，因为探活会消耗配额。接入初期改用一个统一问题，测量 50 个模型的响应时间，用结果做初期权重。
+
+测算时，同厂家串行执行，不同厂家并行执行；单模型上限是 120 秒。最终只有 4 个模型可用，说明“模型目录里存在”不等于“当前能稳定完成统一问题”。
+
+在这批结果里，`omniai/gpt-6.3-astra` 最快，耗时 55.8 秒。omniai 当前只有一个模型，但它是最快的那个。权重落地后，`group/gpt-ada` 实测 5.1 秒返回 `ok`，说明组路由已经能按初期结果把请求送到更合适的渠道。
+
+## 六、余额展示怎么处理
+
+余额接口没有统一标准。部分 provider 提供 `/v1/usage`，可以拉取 balance；部分 provider 需要账号 token，这类接口目前拿不到数据。
+
+现在的处理方式是：打开 status 页时刷新余额并展示。能拉到就显示结果，拉不到则明确标记“无接口”，不把缺失数据伪装成余额为零，也不把账号 token 写进配置或文章。
+
+## 七、这次接入的状态
+
+omniai 已挂入，虽然只有一个模型，但在统一测算里最快。
+
+hollow 已挂入，但生成超时，当前还没有完成有效性验证。因此 hollow 的模型先全部放开，等恢复后再继续验证，不在当前结果上给它下结论。
+
+## 八、教训清单
+
+- 新增一家 provider，要同时改 custom provider、Worker 路由/白名单、D1 模型目录三处。
+- Secrets Store 的命名是注入契约，`custom-` 前缀会导致 secret 不注入，最终表现为 401。
+- provider key 用 API 填入 Secrets Store，不要依赖 dashboard 手工填写。
+- `byok_only` 的边界要明确：只走自挂 provider，不走统一计费。
+- 不用 cron 探活消耗配额；先用统一问题测算响应时间。
+- 初期权重来自可用性和延迟，不是模型数量。
+- 模型组让客户端请求组名，网关负责健康切换和 24 小时粘性。
+- 余额拉不到时明示“无接口”，不要猜测余额。
+- hollow 的超时结果只代表本次未验证，不扩展成对 provider 的整体判断。
